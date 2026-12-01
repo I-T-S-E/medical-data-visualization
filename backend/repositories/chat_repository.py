@@ -101,6 +101,8 @@ def _session_dto(row: Dict[str, Any]) -> Dict[str, Any]:
         "mode": row.get("mode") or "general",
         "title": row.get("title") or "新对话",
         "context": _json_load(row.get("context_json"), {}),
+        "messageCount": int(row.get("message_count") or 0),
+        "lastMessage": (row.get("last_message") or "")[:160],
         "createdAt": _fmt(row.get("created_at")),
         "updatedAt": _fmt(row.get("updated_at")),
         "expiresAt": _fmt(row.get("expires_at")),
@@ -241,18 +243,23 @@ class MySQLChatRepository:
     ) -> List[Dict[str, Any]]:
         self.ensure_schema()
         limit = max(1, min(int(limit or 50), 200))
-        clauses = ["expires_at > NOW()"]
+        clauses = ["s.expires_at > NOW()"]
         params: List[Any] = []
         if client_id:
-            clauses.append("client_id=%s")
+            clauses.append("s.client_id=%s")
             params.append(client_id)
         if mode:
-            clauses.append("mode=%s")
+            clauses.append("s.mode=%s")
             params.append(mode)
         params.append(limit)
         sql = (
-            "SELECT * FROM chat_sessions WHERE {w} "
-            "ORDER BY updated_at DESC LIMIT %s".format(w=" AND ".join(clauses))
+            "SELECT s.*, "
+            "(SELECT COUNT(*) FROM chat_messages m WHERE m.session_id=s.id) AS message_count, "
+            "(SELECT LEFT(m.content, 160) FROM chat_messages m "
+            " WHERE m.session_id=s.id AND m.role='user' "
+            " ORDER BY m.seq DESC LIMIT 1) AS last_message "
+            "FROM chat_sessions s WHERE {w} "
+            "ORDER BY s.updated_at DESC LIMIT %s".format(w=" AND ".join(clauses))
         )
         conn = self._connect()
         try:
@@ -474,13 +481,22 @@ class MemoryChatRepository:
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
         with self._lock:
-            items = [
-                dict(s)
-                for s in self._sessions.values()
-                if not self._expired(s)
-                and (not client_id or s.get("clientId") == client_id)
-                and (not mode or s.get("mode") == mode)
-            ]
+            items = []
+            for session in self._sessions.values():
+                if self._expired(session):
+                    continue
+                if client_id and session.get("clientId") != client_id:
+                    continue
+                if mode and session.get("mode") != mode:
+                    continue
+                item = dict(session)
+                messages = self._messages.get(session["sessionId"], [])
+                item["messageCount"] = len(messages)
+                user_messages = [m for m in messages if m.get("role") == "user"]
+                item["lastMessage"] = (
+                    (user_messages[-1].get("content") or "")[:160] if user_messages else ""
+                )
+                items.append(item)
         items.sort(key=lambda s: s.get("updatedAt") or "", reverse=True)
         return items[: max(1, min(int(limit or 50), 200))]
 

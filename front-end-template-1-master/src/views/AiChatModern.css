@@ -228,6 +228,48 @@
   background: rgba(255, 82, 82, 0.1);
 }
 
+.header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.header-history-btn {
+  border: 1px solid rgba(82, 162, 228, 0.35);
+  background: rgba(82, 162, 228, 0.1);
+  color: #6bb6f0;
+  border-radius: 16px;
+  padding: 5px 12px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.header-history-btn:hover {
+  background: rgba(82, 162, 228, 0.22);
+}
+
+.llm-status {
+  font-size: 11px;
+  padding: 5px 10px;
+  border-radius: 16px;
+  color: rgba(82, 162, 228, 0.7);
+  background: rgba(82, 162, 228, 0.08);
+  border: 1px solid rgba(82, 162, 228, 0.2);
+}
+
+.llm-status.ready {
+  color: #37e2c4;
+  border-color: rgba(55, 226, 196, 0.35);
+}
+
+.llm-status.local {
+  color: #f7b84b;
+  border-color: rgba(247, 184, 75, 0.35);
+}
+
 .status-dot {
   width: 8px;
   height: 8px;

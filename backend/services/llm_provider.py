@@ -67,7 +67,7 @@ class LLMProvider(ABC):
         """逐事件产出：delta / tool_calls / done。"""
 
 
-def _estimate_usage(prompt_text: str, completion_text: str) -> Dict[str, int]:
+def estimate_usage(prompt_text: str, completion_text: str) -> Dict[str, Any]:
     # 粗略估算，真实 usage 由供应商返回时优先使用
     prompt_tokens = max(1, len(prompt_text) // 2)
     completion_tokens = max(1, len(completion_text) // 2)
@@ -233,7 +233,7 @@ class DeepSeekProvider(LLMProvider):
             }
         else:
             if not usage:
-                usage = _estimate_usage(prompt_text, "".join(content_parts))
+                usage = estimate_usage(prompt_text, "".join(content_parts))
             yield {
                 "type": "done",
                 "content": "".join(content_parts),

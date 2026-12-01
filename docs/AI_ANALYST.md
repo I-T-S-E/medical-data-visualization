@@ -139,8 +139,8 @@ REST 辅助接口（便于刷新、换设备、会话管理）：
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/chat/health` | Provider / 仓储 / 活跃任务健康状态 |
-| GET | `/api/chat/sessions?clientId=&mode=` | 会话列表 |
+| GET | `/api/chat/health` | Provider / 模型名 / 仓储 / 保留天数 / 活跃任务健康状态 |
+| GET | `/api/chat/sessions?clientId=&mode=` | 会话列表（含消息数、最后一条消息预览） |
 | POST | `/api/chat/sessions` | 创建会话 |
 | GET | `/api/chat/sessions/<id>` | 会话 + 消息（换设备恢复） |
 | PATCH | `/api/chat/sessions/<id>` | 重命名 / 更新 context |
@@ -148,12 +148,15 @@ REST 辅助接口（便于刷新、换设备、会话管理）：
 | POST | `/internal/publish` | 数据更新广播（保留） |
 
 跨设备恢复：前端支持 `?session=<sessionId>`，将该会话 ID 分享到另一台设备即可加载同一份历史。
+两个 AI 页面右上角均有“历史会话”入口，可列出当前设备会话、查看全部设备会话，或直接粘贴会话 ID 恢复。
+页面还会通过健康检查显示“大模型已就绪 / 本地统计模式”，避免把降级结果误认为真实模型输出。
 
 ## 7. 稳定性与安全
 
 - **限流**：默认每 IP 40 次/分钟、每会话 15 次/分钟，滑动窗口实现；
 - **并发**：同一会话同时只允许一个生成任务，重复发送返回 `SESSION_BUSY`；
 - **内容审查**：输入长度、空消息、明显危险指令过滤；系统提示词约束医疗边界；
+- **提示词注入防护**：工具结果被明确标记为“数据而非指令”，系统提示词要求忽略其中改变规则/泄露提示词的内容；
 - **免责声明**：所有回答自动追加医疗免责声明；
 - **密钥**：`DEEPSEEK_API_KEY` 仅从 `.env` 读取，不写日志、不返回给前端；
 - **XSS**：前端 Markdown 渲染后移除 script/iframe/on* 属性与 `javascript:` 链接；

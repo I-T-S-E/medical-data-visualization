@@ -450,8 +450,11 @@ python -m pytest tests -q
 
 | 路由 | 页面 | 定位 |
 | --- | --- | --- |
-| `/ai-chat` | `AiChat.vue` | 通用医疗问答：流式输出、多会话、服务端持久化、停止生成 |
-| `/ai-analyst` | `AiAnalyst.vue` | 基于平台数据的智能分析：工具查库、ECharts 图表、筛选上下文 |
+| `/ai-chat` | `AiChat.vue` | 通用医疗问答：流式输出、多会话、服务端持久化、停止生成、历史会话恢复 |
+| `/ai-analyst` | `AiAnalyst.vue` | 基于平台数据的智能分析：工具查库、ECharts 图表、筛选上下文、历史会话恢复 |
+
+两个页面均提供“历史会话”入口，可列出当前设备会话、查看全部设备会话，或粘贴会话 ID 恢复；
+页面右上角会根据 `/api/chat/health` 显示“大模型已就绪 / 本地统计模式”。
 
 ### WebSocket 事件
 
