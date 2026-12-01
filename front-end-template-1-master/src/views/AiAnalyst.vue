@@ -11,10 +11,26 @@
       </div>
       <div class="aa-actions">
         <span class="session-chip">会话 {{ shortSessionId }}</span>
+        <span
+          :class="[
+            'llm-badge',
+            llmAvailable === true ? 'ready' : llmAvailable === false ? 'local' : 'unknown',
+          ]"
+          :title="providerName || ''"
+        >
+          {{
+            llmAvailable === true
+              ? "大模型已就绪"
+              : llmAvailable === false
+              ? "本地统计模式"
+              : "模型状态检测中"
+          }}
+        </span>
         <span :class="['conn-badge', connected ? 'online' : 'offline']">
           <i class="dot"></i>
           {{ connected ? "AI 服务已连接" : "AI 服务未连接" }}
         </span>
+        <el-button size="mini" @click="historyVisible = true">历史会话</el-button>
         <el-button size="mini" @click="newSession">新对话</el-button>
         <el-button size="mini" @click="clearChat">清空</el-button>
       </div>
@@ -62,6 +78,9 @@
               <p>
                 我可以调用平台数据工具，回答疾病分布、医院排名、年龄性别特征、月度趋势与相似病例等问题。
                 当前平台共有 {{ formatNumber(totalCases) }} 条病例数据。
+              </p>
+              <p v-if="llmAvailable === false" class="local-hint">
+                当前未配置可用的大模型 API Key，将使用平台本地统计降级；配置后重启 WebSocket 服务即可获得自然语言解读。
               </p>
               <div class="prompt-grid">
                 <div
@@ -250,6 +269,17 @@
         </div>
       </div>
     </div>
+
+    <session-history
+      :visible="historyVisible"
+      mode="analyst"
+      :client-id="clientId"
+      :current-session-id="sessionId"
+      :api-base="wsBaseUrl()"
+      @select="restoreSession"
+      @deleted="handleSessionDeleted"
+      @close="historyVisible = false"
+    />
   </div>
 </template>
 
@@ -257,6 +287,7 @@
 import io from "socket.io-client";
 import { marked } from "marked";
 import AnalystChart from "@/components/AnalystChart.vue";
+import SessionHistory from "@/components/SessionHistory.vue";
 import { fetchMonitorOverview } from "@/api/monitor";
 
 const SESSION_KEY = "ai_analyst_session_v2";
@@ -278,7 +309,7 @@ function randomId(prefix) {
 
 export default {
   name: "AiAnalyst",
-  components: { AnalystChart },
+  components: { AnalystChart, SessionHistory },
   data() {
     return {
       messages: [],
@@ -290,6 +321,9 @@ export default {
       sessionId: "",
       clientId: "",
       currentAssistantId: null,
+      historyVisible: false,
+      llmAvailable: null,
+      providerName: "",
       context: {
         disease: "",
         gender: "",
@@ -301,6 +335,7 @@ export default {
         distributions: { disease: [], gender: [], age: [], hospital: [] },
       },
       pollTimer: null,
+      healthTimer: null,
       quickPrompts: [
         {
           title: "疾病分布",
@@ -364,11 +399,14 @@ export default {
     this.clientId = this.ensureClientId();
     this.sessionId = this.ensureSessionId();
     await this.loadSnapshot();
+    this.checkHealth();
     this.connectSocket();
     this.pollTimer = setInterval(this.loadSnapshot, 30000);
+    this.healthTimer = setInterval(this.checkHealth, 60000);
   },
   beforeDestroy() {
     if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.healthTimer) clearInterval(this.healthTimer);
     if (this.socket) {
       this.socket.disconnect();
       this.socket = null;
@@ -422,6 +460,27 @@ export default {
     wsBaseUrl() {
       if (process.env.VUE_APP_WS_URL) return process.env.VUE_APP_WS_URL;
       return "http://" + window.location.hostname + ":5001";
+    },
+    async checkHealth() {
+      try {
+        const res = await fetch(this.wsBaseUrl() + "/api/chat/health");
+        const body = await res.json();
+        if (body.code === 200 && body.data) {
+          this.llmAvailable = !!body.data.llmAvailable;
+          this.providerName = body.data.model || body.data.provider || "";
+        }
+      } catch (e) {
+        this.llmAvailable = null;
+      }
+    },
+    syncUrlSession(sessionId) {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set("session", sessionId);
+        window.history.replaceState({}, "", url.toString());
+      } catch (e) {
+        // ignore
+      }
     },
     connectSocket() {
       try {
@@ -502,6 +561,7 @@ export default {
       } catch (e) {
         // ignore
       }
+      this.syncUrlSession(this.sessionId);
       this.messages = (data.messages || []).map(this.mapServerMessage);
       this.currentAssistantId = null;
       if (data.active && data.pending && data.pending.length) {
@@ -718,11 +778,36 @@ export default {
       } catch (e) {
         // ignore
       }
+      this.syncUrlSession(this.sessionId);
       this.messages = [];
       this.loading = false;
       this.stopping = false;
       this.currentAssistantId = null;
       this.sendJoin();
+    },
+    restoreSession(sessionId) {
+      if (!sessionId || sessionId === this.sessionId) return;
+      if (this.loading && this.socket && this.connected) {
+        this.socket.emit("stop", { sessionId: this.sessionId });
+      }
+      this.sessionId = sessionId;
+      try {
+        localStorage.setItem(SESSION_KEY, sessionId);
+      } catch (e) {
+        // ignore
+      }
+      this.syncUrlSession(sessionId);
+      this.messages = [];
+      this.loading = false;
+      this.stopping = false;
+      this.currentAssistantId = null;
+      this.sendJoin();
+      this.$message.success("正在恢复会话 " + sessionId.slice(-8));
+    },
+    handleSessionDeleted(sessionId) {
+      if (sessionId === this.sessionId) {
+        this.newSession();
+      }
     },
     clearChat() {
       this.$confirm("确认清空当前会话？服务端历史记录也会删除。", "清空会话", {
@@ -883,6 +968,8 @@ export default {
   .aa-actions {
     display: flex;
     align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
     gap: 10px;
   }
 }
@@ -920,6 +1007,34 @@ export default {
       box-shadow: 0 0 8px #37e2c4;
     }
   }
+}
+
+.llm-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  padding: 4px 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(79, 163, 255, 0.25);
+  color: #8fb6dd;
+  background: rgba(20, 46, 80, 0.4);
+  &.ready {
+    color: #37e2c4;
+    border-color: rgba(55, 226, 196, 0.35);
+  }
+  &.local {
+    color: #f7b84b;
+    border-color: rgba(247, 184, 75, 0.35);
+  }
+}
+
+.local-hint {
+  color: #f7b84b !important;
+  background: rgba(247, 184, 75, 0.08);
+  border: 1px dashed rgba(247, 184, 75, 0.3);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 11px !important;
 }
 
 .aa-layout {

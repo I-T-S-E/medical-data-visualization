@@ -174,6 +174,28 @@ def test_content_review_and_disclaimer():
     assert "医疗免责声明" in ensure_disclaimer("结论")
 
 
+def test_local_fallback_estimates_usage():
+    from backend.services.llm_provider import NullProvider
+
+    service = ChatService(
+        provider=NullProvider(),
+        repository=MemoryChatRepository(),
+        tool_executor=ChatToolExecutor(repository=FakeAnalyticsRepository()),
+    )
+    events = []
+    result = service.handle_message(
+        session_id="s_fallback_usage",
+        content="哪些疾病最多？",
+        emit=lambda event, payload: events.append((event, payload)),
+        mode="analyst",
+    )
+    assert result["ok"] is True
+    assert result["usage"]["totalTokens"] > 0
+    done = [p for e, p in events if e == "done"][-1]
+    assert done["usage"]["estimated"] is True
+    assert done["provider"] == "null"
+
+
 def test_chat_service_keeps_system_prompt_when_history_is_long():
     provider = FakeProvider()
     service = ChatService(
@@ -205,6 +227,9 @@ def test_memory_repository_session_lifecycle():
     repo.touch_session("s_1", client_id="c1", mode="analyst", context={"disease": "高血压"})
     repo.add_message({"sessionId": "s_1", "role": "user", "content": "hi"})
     assert repo.list_sessions(client_id="c1")[0]["sessionId"] == "s_1"
+    sessions = repo.list_sessions(client_id="c1")
+    assert sessions[0]["messageCount"] == 1
+    assert sessions[0]["lastMessage"] == "hi"
     assert len(repo.list_messages("s_1")) == 1
     repo.update_session("s_1", title="新标题")
     assert repo.get_session("s_1")["title"] == "新标题"

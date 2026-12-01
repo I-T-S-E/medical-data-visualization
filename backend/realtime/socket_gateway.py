@@ -354,8 +354,15 @@ def chat_health():
                 "status": "ok",
                 "serverTime": _now(),
                 "provider": provider.name,
+                "model": getattr(provider, "model", None),
                 "llmAvailable": bool(provider.is_available()),
                 "repository": type(service.repository).__name__,
+                "repositoryHealthy": (
+                    bool(service.repository.healthcheck())
+                    if hasattr(service.repository, "healthcheck")
+                    else None
+                ),
+                "retentionDays": getattr(service.repository, "retention_days", None),
                 "activeRuns": len(_active_runs),
                 "schedulerRunning": bool(_scheduler and _scheduler.running),
                 "protocol": 1,

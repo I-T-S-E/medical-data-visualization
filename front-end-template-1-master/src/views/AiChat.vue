@@ -65,6 +65,12 @@
           <span class="header-subtitle">基于 DeepSeek 的流式医疗咨询 · 会话历史服务端保存 30 天</span>
         </div>
         <div class="header-actions">
+          <span
+            :class="['llm-status', llmAvailable === true ? 'ready' : llmAvailable === false ? 'local' : 'unknown']"
+          >
+            {{ llmAvailable === true ? 'DeepSeek 已就绪' : llmAvailable === false ? '本地模式' : '检测中' }}
+          </span>
+          <button class="header-history-btn" @click="historyVisible = true">历史会话</button>
           <span :class="['connection-status', wsConnected ? 'connected' : 'disconnected']">
             <span class="status-dot"></span>
             {{ wsConnected ? '已连接' : '未连接' }}
@@ -172,12 +178,24 @@
         </div>
       </div>
     </div>
+
+    <session-history
+      :visible="historyVisible"
+      mode="general"
+      :client-id="clientId"
+      :current-session-id="currentConversationId"
+      :api-base="wsBaseUrl()"
+      @select="restoreSession"
+      @deleted="handleSessionDeleted"
+      @close="historyVisible = false"
+    />
   </div>
 </template>
 
 <script>
 import io from 'socket.io-client';
 import { marked } from 'marked';
+import SessionHistory from '@/components/SessionHistory.vue';
 
 const CLIENT_KEY = 'ai_chat_client_id_v2';
 const CONVERSATIONS_KEY = 'ai_chat_conversations';
@@ -189,6 +207,7 @@ function randomId(prefix) {
 
 export default {
   name: 'AiChat',
+  components: { SessionHistory },
   data() {
     return {
       conversations: [],
@@ -202,7 +221,10 @@ export default {
       editingTitle: '',
       sidebarVisible: true,
       clientId: '',
-      currentAssistantId: null
+      currentAssistantId: null,
+      historyVisible: false,
+      llmAvailable: null,
+      healthTimer: null
     }
   },
 
@@ -224,14 +246,19 @@ export default {
 
     const shared = this.sharedSessionId();
     if (shared) {
-      this.conversations.unshift({
-        id: shared,
-        title: '共享会话',
-        messages: [],
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      });
-      this.currentConversationId = shared;
+      const existing = this.conversations.find(c => c.id === shared);
+      if (existing) {
+        this.currentConversationId = shared;
+      } else {
+        this.conversations.unshift({
+          id: shared,
+          title: '共享会话',
+          messages: [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        });
+        this.currentConversationId = shared;
+      }
     }
 
     if (this.conversations.length === 0) {
@@ -241,9 +268,12 @@ export default {
     }
 
     this.connectWebSocket();
+    this.checkHealth();
+    this.healthTimer = setInterval(this.checkHealth, 60000);
   },
 
   beforeDestroy() {
+    if (this.healthTimer) clearInterval(this.healthTimer);
     if (this.socket) {
       this.socket.disconnect();
       this.socket = null;
@@ -294,6 +324,7 @@ export default {
       this.currentAssistantId = null;
       this.isLoading = false;
       this.saveConversations();
+      this.syncUrlSession(newConversation.id);
       this.sendJoin();
 
       this.$nextTick(() => {
@@ -310,6 +341,8 @@ export default {
       this.currentAssistantId = null;
       this.isLoading = false;
       this.stopping = false;
+      this.saveConversations();
+      this.syncUrlSession(id);
       this.sendJoin();
       this.$nextTick(this.scrollToBottom);
     },
@@ -323,6 +356,7 @@ export default {
         if (this.currentConversationId === id) {
           if (this.conversations.length > 0) {
             this.currentConversationId = this.conversations[0].id;
+            this.syncUrlSession(this.currentConversationId);
             this.sendJoin();
           } else {
             this.createNewChat();
@@ -366,6 +400,69 @@ export default {
     wsBaseUrl() {
       if (process.env.VUE_APP_WS_URL) return process.env.VUE_APP_WS_URL;
       return 'http://' + window.location.hostname + ':5001';
+    },
+
+    async checkHealth() {
+      try {
+        const res = await fetch(this.wsBaseUrl() + '/api/chat/health');
+        const body = await res.json();
+        if (body.code === 200 && body.data) {
+          this.llmAvailable = !!body.data.llmAvailable;
+        }
+      } catch (e) {
+        this.llmAvailable = null;
+      }
+    },
+
+    syncUrlSession(sessionId) {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set('session', sessionId);
+        window.history.replaceState({}, '', url.toString());
+      } catch (e) {
+        // ignore
+      }
+    },
+
+    restoreSession(sessionId) {
+      if (!sessionId || sessionId === this.currentConversationId) return;
+      if (this.isLoading && this.socket && this.wsConnected) {
+        this.socket.emit('stop', { sessionId: this.currentConversationId });
+      }
+      let conversation = this.conversations.find(c => c.id === sessionId);
+      if (!conversation) {
+        conversation = {
+          id: sessionId,
+          title: '恢复的会话',
+          messages: [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        };
+        this.conversations.unshift(conversation);
+      }
+      this.currentConversationId = sessionId;
+      this.currentAssistantId = null;
+      this.isLoading = false;
+      this.stopping = false;
+      this.saveConversations();
+      this.syncUrlSession(sessionId);
+      this.sendJoin();
+      this.$message.success('正在恢复会话 ' + sessionId.slice(-8));
+    },
+
+    handleSessionDeleted(sessionId) {
+      const index = this.conversations.findIndex(c => c.id === sessionId);
+      if (index > -1) this.conversations.splice(index, 1);
+      if (this.currentConversationId === sessionId) {
+        if (this.conversations.length > 0) {
+          this.currentConversationId = this.conversations[0].id;
+          this.syncUrlSession(this.currentConversationId);
+          this.sendJoin();
+        } else {
+          this.createNewChat();
+        }
+      }
+      this.saveConversations();
     },
 
     connectWebSocket() {
