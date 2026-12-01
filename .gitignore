@@ -33,3 +33,10 @@ python-3.8.0-amd64.exe
 # ---- 预训练模型权重（体积过大，请自行下载）----
 *.bin
 *.pth
+
+# ---- 运行日志（任务6）----
+flask_out.log
+flask_err.log
+backend.log
+backend.err.log
+backend.pid

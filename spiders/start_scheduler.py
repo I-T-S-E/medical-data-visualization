@@ -25,6 +25,11 @@ logger.addHandler(console_handler)
 # 添加当前目录到Python路径
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
+# [任务6] 项目根目录加入路径，以便调度器调用 backend.ml / machine
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
 # 导入各个模块
 try:
     from scheduler_manager import scheduler_manager
@@ -35,6 +40,18 @@ try:
 except Exception as e:
     logger.error(f"导入模块失败: {e}")
     sys.exit(1)
+
+
+def scheduled_retrain_textcnn():
+    """[任务6] 重训练 TextCNN + 评估注册 + Champion/Challenger 判定。"""
+    logger.info("定时任务触发 TextCNN 重训练")
+    try:
+        from backend.services.model_service import model_service
+
+        return model_service.retrain("textcnn")
+    except Exception as e:
+        logger.error(f"TextCNN 重训练失败: {e}")
+        return {'status': 'failed', 'error': str(e)}
 
 class SchedulerSystem:
     """定时任务系统管理器"""
@@ -92,6 +109,16 @@ class SchedulerSystem:
                     'args': (),
                     'kwargs': {},
                     'description': '自动重训练模型'
+                },
+                # [任务6] TextCNN 周重训练（方案 7.2：每周日 3:00，完成后写指标并推 model.trained）
+                'retrain_textcnn': {
+                    'job_id': 'retrain_textcnn',
+                    'trigger': 'cron',
+                    'cron_expression': {'day_of_week': 0, 'hour': 3, 'minute': 30},
+                    'func': scheduled_retrain_textcnn,
+                    'args': (),
+                    'kwargs': {},
+                    'description': 'TextCNN 周重训练与指标注册'
                 },
                 # 模型评估任务配置
                 'evaluate_model': {

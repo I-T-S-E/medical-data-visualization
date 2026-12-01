@@ -365,6 +365,16 @@ class MedicalAI:
             # 获取具体的置信度数值 (float)
             confidence_val = float(conf.cpu().numpy()[0])
 
+            # [任务6] 全类别概率列表（按概率降序），供多模型集成与前端展示
+            probs_np = probs.cpu().numpy()[0]
+            prob_list = sorted(
+                (
+                    {"disease": str(cls), "prob": float(p)}
+                    for cls, p in zip(self.label_encoder.classes_, probs_np)
+                ),
+                key=lambda x: -x["prob"],
+            )
+
             # === 防线 2: 置信度阈值截断 (Confidence Threshold) ===
             # 设定一个“及格线”，通常设为 0.4 或 0.5。
             # 如果最高概率都低于这个线，说明模型在瞎猜。
@@ -401,7 +411,8 @@ class MedicalAI:
             'prediction': {
                 'disease': disease,
                 'confidence': confidence_val,  # 返回原始置信度
-                'advice': advice
+                'advice': advice,
+                'probabilities': prob_list  # [任务6] 全类别概率
             },
             'similar_cases': similar_cases
         }

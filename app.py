@@ -9,6 +9,14 @@ from datetime import datetime
 import re
 from collections import Counter
 
+# Windows GBK 控制台下避免 emoji/特殊字符打印导致启动崩溃
+if hasattr(sys.stdout, 'reconfigure'):
+    try:
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
 import matplotlib
 
 matplotlib.use('Agg')
@@ -32,16 +40,17 @@ from utils.db_config import get_db_connection
 
 from utils.getAllData import *
 from utils.getPublicData import *
-from machine.tree import *
 
 load_dotenv()
 
-# ================= [新增] AI 模块导入 =================
+# ================= [新增] AI 模块导入（可选依赖） =================
+# BERT 依赖（transformers/torch 权重）较重，且模型权重可能未随仓库分发。
+# 导入失败时只降级 /submitModel 预测能力，不阻塞首页、数据管理与监控中心启动。
 try:
-    # 尝试从 machine/tree.py 导入 MedicalAI 类
+    from machine.tree import *
     from machine.tree import MedicalAI
-except ImportError as e:
-    print(f"⚠️ 导入模型失败，请检查 machine/tree.py 是否存在。错误: {e}")
+except Exception as e:
+    print(f"⚠️ 导入 BERT 模块失败，/submitModel 将不可用。错误: {e}")
     MedicalAI = None
 
 # ================= [新增] 爬虫调度模块导入 =================
@@ -64,6 +73,30 @@ try:
     app.register_blueprint(data_bp)
 except Exception as _data_bp_error:
     print(f"⚠️ 注册 /api/v1/data 蓝图失败: {_data_bp_error}")
+
+# ================= [任务3] 数据监控中心 =================
+try:
+    from backend.api.monitor_api import monitor_bp
+
+    app.register_blueprint(monitor_bp)
+except Exception as _monitor_bp_error:
+    print(f"⚠️ 注册 /data/monitor 蓝图失败: {_monitor_bp_error}")
+
+# ================= [任务3] 模型评估与版本中心 =================
+try:
+    from backend.api.model_api import model_bp
+
+    app.register_blueprint(model_bp)
+except Exception as _model_bp_error:
+    print(f"⚠️ 注册 /models 蓝图失败: {_model_bp_error}")
+
+# ================= [任务6] 多模型预测 =================
+try:
+    from backend.api.prediction_api import prediction_bp
+
+    app.register_blueprint(prediction_bp)
+except Exception as _pred_bp_error:
+    print(f"⚠️ 注册 /api/v1/predict 蓝图失败: {_pred_bp_error}")
 
 
 @app.route('/internal/data-changed', methods=['POST'])
@@ -519,17 +552,46 @@ def submitModel():
                     'data': {'resultData': '症状文本不能为空'}
                 })
 
-            # [修改] 1. 检查 AI 引擎是否正常启动
-            if ai_engine is None:
+            # [修改] 2. 调用 BERT 模型预测；失败时降级到 registry 可用模型
+            def _fallback_predict():
+                """BERT 不可用时的降级预测（textcnn / baseline / ensemble）。"""
+                from backend.ml.similar_cases import find_similar_cases
+                from backend.services.prediction_service import prediction_service
+
+                fb = prediction_service.predict(content, None)
                 return jsonify({
-                    'message': 'AI服务未就绪',
-                    'code': 500,
-                    'data': {'resultData': '后台 AI 模型未加载，请检查服务器日志'}
+                    'message': 'success',
+                    'code': 200,
+                    'data': {
+                        'resultData': fb['disease'],
+                        'confidence': float(fb['confidence']),
+                        'advice': fb['advice'],
+                        'similarCases': find_similar_cases(content, top_k=3),
+                        'probabilities': fb.get('probabilities', []),
+                        'model': fb.get('model', 'unknown'),
+                    }
                 })
 
-            # [修改] 2. 调用 BERT 模型预测
-            # ai_engine.predict 返回结构：{'prediction': {...}, 'similar_cases': [...]}
-            ai_result = ai_engine.predict(content)
+            # [修改] 1. 检查 AI 引擎是否正常启动
+            if ai_engine is None:
+                try:
+                    return _fallback_predict()
+                except Exception as _fb_err:
+                    return jsonify({
+                        'message': 'AI服务未就绪',
+                        'code': 500,
+                        'data': {'resultData': f'后台 AI 模型未加载，请检查服务器日志（{_fb_err}）'}
+                    })
+
+            try:
+                # ai_engine.predict 返回结构：{'prediction': {...}, 'similar_cases': [...]}
+                ai_result = ai_engine.predict(content)
+            except Exception as _bert_err:
+                print(f"[System] BERT 预测失败，降级到 registry: {_bert_err}")
+                try:
+                    return _fallback_predict()
+                except Exception:
+                    raise _bert_err
 
             prediction = ai_result['prediction']
             similar_cases = ai_result['similar_cases']
@@ -542,7 +604,10 @@ def submitModel():
                     # [修复] 之前这里乘了100，前端又乘了100导致变成2080%。现在只传 float，交给前端处理格式。
                     'confidence': float(prediction['confidence']),
                     'advice': prediction['advice'],
-                    'similarCases': similar_cases
+                    'similarCases': similar_cases,
+                    # [任务6] 新增字段（旧字段保持不变）
+                    'probabilities': prediction.get('probabilities', []),
+                    'model': 'bert',
                 }
             })
         else:

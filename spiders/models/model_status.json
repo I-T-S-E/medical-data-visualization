@@ -1,9 +1,9 @@
 {
-  "last_train_time": "2025-12-08 15:18:56",
+  "last_train_time": "2026-11-24 11:27:32",
   "last_train_status": "success",
-  "train_count": 11,
-  "model_version": "1.0.11",
-  "accuracy": 0.5348039215686274,
+  "train_count": 12,
+  "model_version": "1.0.12",
+  "accuracy": 0.6783216783216783,
   "best_params": {
     "bootstrap": true,
     "ccp_alpha": 0.0,
@@ -17,7 +17,6 @@
     "min_samples_leaf": 1,
     "min_samples_split": 2,
     "min_weight_fraction_leaf": 0.0,
-    "monotonic_cst": null,
     "n_estimators": 100,
     "n_jobs": null,
     "oob_score": false,
@@ -25,6 +24,6 @@
     "verbose": 0,
     "warm_start": false
   },
-  "data_samples": 30600,
+  "data_samples": 714,
   "last_error": null
 }

@@ -186,14 +186,19 @@ def handle_data_disconnect():
 
 @app.route('/internal/publish', methods=['POST'])
 def internal_publish():
-    """内部入口：向 /ws/data 房间广播 data.updated 事件。"""
+    """内部入口：向 /ws/data 房间广播事件。
+
+    默认事件名 data.updated；payload 携带 event 字段可指定
+    （任务(6)：model.trained 用于模型中心实时刷新）。
+    """
     token = os.getenv('INTERNAL_TOKEN', 'dev-internal-token')
     if request.headers.get('X-Internal-Token') != token:
         return jsonify({'message': 'forbidden', 'code': 401, 'data': {}}), 401
 
     payload = request.get_json(force=True, silent=True) or {}
-    socketio.emit('data.updated', payload, namespace='/ws/data')
-    logger.info(f"[ws/data] broadcast data.updated: {payload}")
+    event_name = payload.pop('event', None) or 'data.updated'
+    socketio.emit(event_name, payload, namespace='/ws/data')
+    logger.info(f"[ws/data] broadcast {event_name}: {payload}")
     return jsonify({'message': 'success', 'code': 200, 'data': payload})
 
 

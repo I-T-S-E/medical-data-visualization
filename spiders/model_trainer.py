@@ -562,10 +562,23 @@ class ModelTrainer:
                 }
                 for i in top_indices
             ]
-            
+
+            # [任务6] 全类别概率（按概率降序），供集成模型与统一接口使用
+            all_probabilities = sorted(
+                (
+                    {
+                        'disease': str(cls),
+                        'prob': float(p),
+                    }
+                    for cls, p in zip(self.target_encoder.classes_, probabilities[0])
+                ),
+                key=lambda x: -x['prob'],
+            )
+
             return {
                 'predicted_disease': predicted_class,
                 'top_predictions': top_predictions,
+                'probabilities': all_probabilities,
                 'model_version': self.model_status.get('model_version', 'unknown')
             }
         except Exception as e:
