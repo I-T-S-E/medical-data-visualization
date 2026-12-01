@@ -6,15 +6,17 @@
         <span class="aa-title-bar"></span>
         <div>
           <h2>AI 数据分析助手</h2>
-          <p>基于平台实时病例数据的智能分析问答，支持携带筛选条件与数据上下文</p>
+          <p>基于平台病例数据的工具查库分析，支持流式回答、图表与历史会话恢复</p>
         </div>
       </div>
       <div class="aa-actions">
+        <span class="session-chip">会话 {{ shortSessionId }}</span>
         <span :class="['conn-badge', connected ? 'online' : 'offline']">
           <i class="dot"></i>
           {{ connected ? "AI 服务已连接" : "AI 服务未连接" }}
         </span>
-        <el-button size="mini" @click="clearChat">清空对话</el-button>
+        <el-button size="mini" @click="newSession">新对话</el-button>
+        <el-button size="mini" @click="clearChat">清空</el-button>
       </div>
     </div>
 
@@ -45,19 +47,21 @@
               时间范围
               <select v-model="context.range">
                 <option value="all">全部时间</option>
+                <option value="recent7">最近 7 天</option>
                 <option value="recent30">最近 30 天</option>
                 <option value="recent90">最近 90 天</option>
               </select>
             </label>
-            <span class="context-hint">条件会随问题一起发送给分析助手</span>
+            <span class="context-hint">条件随问题发送，助手会调用只读数据工具</span>
           </div>
 
           <div ref="messageList" class="message-list">
-            <div v-if="!messages.length" class="welcome">
+            <div v-if="!messages.length && !loading" class="welcome">
               <div class="welcome-icon">AI</div>
               <h3>您好，我是 AI 数据分析助手</h3>
               <p>
-                我可以结合当前平台 {{ totalCases }} 条病例数据，回答疾病分布、医院排名、年龄性别特征等问题。
+                我可以调用平台数据工具，回答疾病分布、医院排名、年龄性别特征、月度趋势与相似病例等问题。
+                当前平台共有 {{ formatNumber(totalCases) }} 条病例数据。
               </p>
               <div class="prompt-grid">
                 <div
@@ -73,8 +77,8 @@
             </div>
 
             <div
-              v-for="(message, index) in messages"
-              :key="index"
+              v-for="message in messages"
+              :key="message.id"
               :class="['message-row', message.role]"
             >
               <div class="avatar">{{ message.role === 'assistant' ? 'AI' : '我' }}</div>
@@ -82,15 +86,49 @@
                 <div class="message-meta">
                   {{ message.role === 'assistant' ? 'AI 数据分析助手' : '您' }}
                   <span>{{ message.time }}</span>
+                  <span v-if="message.status === 'streaming' && isActiveMessage(message)" class="live-tag">
+                    生成中
+                  </span>
+                  <span v-else-if="message.status === 'interrupted'" class="interrupt-tag">已中断</span>
                 </div>
+
+                <div v-if="message.tools && message.tools.length" class="tool-strip">
+                  <span
+                    v-for="(tool, index) in message.tools"
+                    :key="index"
+                    :class="['tool-chip', tool.status]"
+                    :title="tool.summary || ''"
+                  >
+                    <i class="tool-dot"></i>
+                    {{ tool.status === "running" ? "正在查询：" : "" }}{{ tool.label || tool.name }}
+                  </span>
+                </div>
+
+                <div v-if="message.charts && message.charts.length" class="chart-list">
+                  <analyst-chart
+                    v-for="(chart, index) in message.charts"
+                    :key="chart.id || index"
+                    :spec="chart.spec"
+                  />
+                </div>
+
                 <div
+                  v-if="message.content || message.status === 'streaming'"
                   class="message-content"
                   v-html="formatMessage(message.content)"
                 ></div>
+
+                <div v-if="message.status === 'error'" class="error-note">
+                  本次生成出现异常，已保留可用的部分结果，可重试或缩小筛选范围。
+                </div>
+
+                <div v-if="message.usage && message.usage.totalTokens" class="usage-note">
+                  tokens {{ message.usage.totalTokens }}{{ message.usage.estimated ? "（估算）" : "" }}
+                </div>
               </div>
             </div>
 
-            <div v-if="loading" class="message-row assistant">
+            <div v-if="loading && !hasStreamingMessage" class="message-row assistant">
               <div class="avatar">AI</div>
               <div class="message-body">
                 <div class="message-meta">AI 数据分析助手<span>正在分析…</span></div>
@@ -104,20 +142,32 @@
               ref="input"
               v-model="input"
               rows="2"
-              placeholder="例如：当前病例中哪些疾病最多？肺炎病例主要集中在哪里？"
+              placeholder="例如：最近一个月高血压患者年龄分布 / 哪些医院肺炎病例最多？"
               @keydown.enter.exact.prevent="send"
             ></textarea>
             <div class="composer-actions">
               <span class="composer-tip">Enter 发送 · Shift + Enter 换行</span>
-              <el-button
-                size="mini"
-                type="primary"
-                :loading="loading"
-                :disabled="!input.trim() || loading"
-                @click="send"
-              >
-                发送
-              </el-button>
+              <div class="composer-buttons">
+                <el-button
+                  v-if="loading"
+                  size="mini"
+                  type="danger"
+                  plain
+                  :disabled="stopping"
+                  @click="stopGeneration"
+                >
+                  {{ stopping ? "正在停止…" : "停止生成" }}
+                </el-button>
+                <el-button
+                  size="mini"
+                  type="primary"
+                  :loading="loading && !stopping"
+                  :disabled="!input.trim() || loading"
+                  @click="send"
+                >
+                  发送
+                </el-button>
+              </div>
             </div>
           </div>
         </div>
@@ -152,11 +202,7 @@
 
             <div class="side-block">
               <div class="side-block-title">疾病分布 Top 5</div>
-              <div
-                v-for="item in topDiseases"
-                :key="item.name"
-                class="bar-item"
-              >
+              <div v-for="item in topDiseases" :key="item.name" class="bar-item">
                 <div class="bar-top">
                   <span>{{ item.name }}</span>
                   <span>{{ item.value }}</span>
@@ -174,9 +220,7 @@
                 :key="item.name"
                 class="rank-item"
               >
-                <span :class="['rank-index', index < 3 ? 'hot' : '']">
-                  {{ index + 1 }}
-                </span>
+                <span :class="['rank-index', index < 3 ? 'hot' : '']">{{ index + 1 }}</span>
                 <span class="rank-name">{{ item.name }}</span>
                 <span class="rank-value">{{ item.value }}</span>
               </div>
@@ -202,7 +246,7 @@
         </dv-border-box-12>
 
         <div class="disclaimer">
-          分析结果由大模型基于平台数据生成，仅供参考，不替代医生诊断。
+          <strong>医疗免责声明：</strong>分析结果由大模型基于平台脱敏病例数据生成，仅供科研与健康管理参考，不构成诊断或处方建议；如有不适请及时就医。
         </div>
       </div>
     </div>
@@ -212,26 +256,40 @@
 <script>
 import io from "socket.io-client";
 import { marked } from "marked";
+import AnalystChart from "@/components/AnalystChart.vue";
 import { fetchMonitorOverview } from "@/api/monitor";
 
-const STORAGE_KEY = "ai_analyst_messages_v1";
+const SESSION_KEY = "ai_analyst_session_v2";
+const CLIENT_KEY = "ai_analyst_client_id";
 const RANGE_LABELS = {
   all: "全部时间",
+  recent7: "最近 7 天",
   recent30: "最近 30 天",
   recent90: "最近 90 天",
 };
 
+function randomId(prefix) {
+  return (
+    prefix +
+    Date.now().toString(36) +
+    Math.random().toString(36).slice(2, 10)
+  );
+}
+
 export default {
   name: "AiAnalyst",
+  components: { AnalystChart },
   data() {
     return {
       messages: [],
       input: "",
-      lastQuestion: "",
       loading: false,
-      socket: null,
+      stopping: false,
       connected: false,
-      responseTimer: null,
+      socket: null,
+      sessionId: "",
+      clientId: "",
+      currentAssistantId: null,
       context: {
         disease: "",
         gender: "",
@@ -246,8 +304,8 @@ export default {
       quickPrompts: [
         {
           title: "疾病分布",
-          desc: "当前病例中哪些疾病最多？",
-          question: "当前病例中哪些疾病最多？请列出前 5 名，并结合数量做简要分析。",
+          desc: "当前哪些疾病最多？",
+          question: "当前平台病例中哪些疾病最多？请列出前 5 名并分析占比。",
         },
         {
           title: "医院排名",
@@ -255,9 +313,14 @@ export default {
           question: "按病例数统计，当前数据中病例最多的医院有哪些？请给出前 5 名。",
         },
         {
-          title: "人群特征",
-          desc: "年龄与性别有什么特点？",
-          question: "结合当前数据，总结病例在年龄和性别上的分布特征。",
+          title: "年龄特征",
+          desc: "最近一个月年龄分布",
+          question: "最近一个月高血压患者的年龄分布如何？请按年龄段统计。",
+        },
+        {
+          title: "月度趋势",
+          desc: "病例随月份如何变化？",
+          question: "请分析平台病例的月度趋势，并说明数据覆盖的时间范围。",
         },
       ],
     };
@@ -281,59 +344,97 @@ export default {
     topHospitals() {
       return (this.snapshot.distributions.hospital || []).slice(0, 5);
     },
+    shortSessionId() {
+      return this.sessionId ? this.sessionId.slice(-8) : "-";
+    },
+    hasStreamingMessage() {
+      return this.messages.some(
+        (m) => m.role === "assistant" && m.status === "streaming"
+      );
+    },
     contextText() {
-      const parts = [];
-      parts.push("疾病=" + (this.context.disease || "全部"));
-      parts.push("性别=" + (this.context.gender || "全部"));
-      parts.push("时间=" + (RANGE_LABELS[this.context.range] || "全部时间"));
-      return parts.join("；");
+      return [
+        "疾病=" + (this.context.disease || "全部"),
+        "性别=" + (this.context.gender || "全部"),
+        "时间=" + (RANGE_LABELS[this.context.range] || "全部时间"),
+      ].join("；");
     },
   },
   async mounted() {
-    this.loadMessages();
+    this.clientId = this.ensureClientId();
+    this.sessionId = this.ensureSessionId();
     await this.loadSnapshot();
     this.connectSocket();
     this.pollTimer = setInterval(this.loadSnapshot, 30000);
-    this.$nextTick(this.scrollToBottom);
   },
   beforeDestroy() {
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
-    if (this.responseTimer) {
-      clearTimeout(this.responseTimer);
-      this.responseTimer = null;
-    }
+    if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.socket) {
       this.socket.disconnect();
       this.socket = null;
     }
   },
   methods: {
+    ensureClientId() {
+      let id = "";
+      try {
+        id = localStorage.getItem(CLIENT_KEY) || "";
+      } catch (e) {
+        id = "";
+      }
+      if (!id) {
+        id = randomId("c_");
+        try {
+          localStorage.setItem(CLIENT_KEY, id);
+        } catch (e) {
+          // ignore
+        }
+      }
+      return id;
+    },
+    ensureSessionId() {
+      let id = "";
+      try {
+        const params = new URLSearchParams(window.location.search);
+        id = params.get("session") || localStorage.getItem(SESSION_KEY) || "";
+      } catch (e) {
+        id = "";
+      }
+      if (!id) id = randomId("s_");
+      try {
+        localStorage.setItem(SESSION_KEY, id);
+      } catch (e) {
+        // ignore
+      }
+      return id;
+    },
     formatNumber(value) {
       return Number(value || 0).toLocaleString("zh-CN");
     },
     async loadSnapshot() {
       try {
         const res = await fetchMonitorOverview();
-        if (res.code === 200 && res.data) {
-          this.snapshot = res.data;
-        }
+        if (res.code === 200 && res.data) this.snapshot = res.data;
       } catch (err) {
-        // 数据概览失败不影响对话
+        // 概览失败不影响对话
       }
+    },
+    wsBaseUrl() {
+      if (process.env.VUE_APP_WS_URL) return process.env.VUE_APP_WS_URL;
+      return "http://" + window.location.hostname + ":5001";
     },
     connectSocket() {
       try {
-        const socketUrl = `http://${window.location.hostname}:5001/ws/chat`;
-        this.socket = io(socketUrl, {
+        this.socket = io(this.wsBaseUrl() + "/ws/chat", {
+          path: "/socket.io/",
           transports: ["websocket", "polling"],
           reconnection: true,
-          reconnectionDelay: 2000,
+          reconnectionDelay: 1500,
+          reconnectionAttempts: Infinity,
         });
         this.socket.on("connect", () => {
           this.connected = true;
+          this.sendJoin();
         });
         this.socket.on("disconnect", () => {
           this.connected = false;
@@ -341,19 +442,210 @@ export default {
         this.socket.on("connect_error", () => {
           this.connected = false;
         });
-        this.socket.on("response", (data) => {
-          this.clearResponseTimer();
-          this.loading = false;
-          if (!data) return;
-          if (data.type === "response") {
-            this.addMessage("assistant", data.content || "");
-          } else if (data.type === "error") {
-            this.$message.warning("AI 服务暂不可用，已返回本地实时统计结果");
-            this.addMessage("assistant", this.buildLocalAnswer(this.lastQuestion));
-          }
+        this.socket.on("connected", () => {
+          this.connected = true;
         });
+        this.socket.on("session", this.handleSession);
+        this.socket.on("delta", this.handleDelta);
+        this.socket.on("tool", this.handleTool);
+        this.socket.on("chart", this.handleChart);
+        this.socket.on("done", this.handleDone);
+        this.socket.on("error", this.handleError);
+        this.socket.on("pong", this.handlePong);
       } catch (err) {
         this.connected = false;
+      }
+    },
+    sendJoin() {
+      if (!this.socket || !this.socket.connected) return;
+      this.socket.emit("join", {
+        sessionId: this.sessionId,
+        clientId: this.clientId,
+        mode: "analyst",
+        context: this.normalizedContext(),
+      });
+    },
+    normalizedContext() {
+      return {
+        disease: this.context.disease,
+        gender: this.context.gender,
+        dateRange: this.context.range,
+      };
+    },
+    mapServerMessage(message) {
+      return {
+        id: message.messageId,
+        role: message.role,
+        content: message.content || "",
+        time: this.formatTime(message.createdAt),
+        status: message.status || "done",
+        charts: message.charts || [],
+        tools: this.mapToolTrace(message.toolTrace || []),
+        usage: message.usage || {},
+      };
+    },
+    mapToolTrace(trace) {
+      return trace.map((item) => ({
+        name: item.name,
+        label: item.label || item.name,
+        args: item.args || {},
+        status: item.ok === false ? "error" : "done",
+        summary: item.summary || item.error || "",
+      }));
+    },
+    handleSession(data) {
+      if (!data || !data.session) return;
+      if (data.session.sessionId !== this.sessionId) return;
+      this.sessionId = data.session.sessionId;
+      try {
+        localStorage.setItem(SESSION_KEY, this.sessionId);
+      } catch (e) {
+        // ignore
+      }
+      this.messages = (data.messages || []).map(this.mapServerMessage);
+      this.currentAssistantId = null;
+      if (data.active && data.pending && data.pending.length) {
+        const pending = data.pending[data.pending.length - 1];
+        this.currentAssistantId = pending.messageId;
+        this.loading = true;
+      } else {
+        this.loading = false;
+      }
+      this.$nextTick(this.scrollToBottom);
+    },
+    ensureAssistantMessage(messageId, createOptions) {
+      let message = this.messages.find((m) => m.id === messageId);
+      if (message) return message;
+      message = {
+        id: messageId || randomId("m_"),
+        role: "assistant",
+        content: "",
+        time: this.formatTime(new Date().toISOString()),
+        status: "streaming",
+        charts: [],
+        tools: [],
+        usage: {},
+        ...(createOptions || {}),
+      };
+      this.messages.push(message);
+      return message;
+    },
+    handleDelta(data) {
+      if (!data) return;
+      if (data.sessionId && data.sessionId !== this.sessionId) return;
+      if (data.start) {
+        const existing = this.messages.find((m) => m.id === data.messageId);
+        if (existing) {
+          existing.content = "";
+          existing.status = "streaming";
+        } else {
+          this.ensureAssistantMessage(data.messageId, { status: "streaming" });
+        }
+        this.currentAssistantId = data.messageId;
+        this.loading = true;
+      } else if (data.content) {
+        const message = this.ensureAssistantMessage(data.messageId, {
+          status: "streaming",
+        });
+        message.content = (message.content || "") + data.content;
+        message.status = "streaming";
+        this.currentAssistantId = data.messageId;
+        this.loading = true;
+      }
+      this.$nextTick(this.scrollToBottom);
+    },
+    handleTool(data) {
+      if (!data) return;
+      if (data.sessionId && data.sessionId !== this.sessionId) return;
+      const message = this.ensureAssistantMessage(data.messageId);
+      if (!message.tools) message.tools = [];
+      const label = data.label || data.name;
+      const existing = message.tools.find(
+        (t) => t.name === data.name && t.status === "running"
+      );
+      if (data.status === "running") {
+        message.tools.push({
+          name: data.name,
+          label,
+          args: data.args || {},
+          status: "running",
+          summary: "",
+        });
+      } else if (existing) {
+        existing.status = data.status;
+        existing.summary = data.summary || data.error || "";
+      } else {
+        message.tools.push({
+          name: data.name,
+          label,
+          args: data.args || {},
+          status: data.status,
+          summary: data.summary || data.error || "",
+        });
+      }
+      this.$nextTick(this.scrollToBottom);
+    },
+    handleChart(data) {
+      if (!data || !data.spec) return;
+      if (data.sessionId && data.sessionId !== this.sessionId) return;
+      const message = this.ensureAssistantMessage(data.messageId);
+      if (!message.charts) message.charts = [];
+      const exists = message.charts.some(
+        (chart) => JSON.stringify(chart.spec) === JSON.stringify(data.spec)
+      );
+      if (!exists) {
+        message.charts.push({
+          id: randomId("chart_"),
+          tool: data.tool,
+          spec: data.spec,
+        });
+      }
+      this.$nextTick(this.scrollToBottom);
+    },
+    handleDone(data) {
+      if (!data) return;
+      if (data.sessionId && data.sessionId !== this.sessionId) return;
+      const message = this.messages.find((m) => m.id === data.messageId);
+      if (message) {
+        message.status = data.stopped ? "stopped" : "done";
+        message.usage = data.usage || {};
+        if (data.charts && data.charts.length && !message.charts.length) {
+          message.charts = data.charts;
+        }
+      }
+      this.loading = false;
+      this.stopping = false;
+      this.currentAssistantId = null;
+      if (data.degraded) {
+        this.$message.warning("大模型暂不可用，已返回本地统计降级结果");
+      }
+      this.$nextTick(this.scrollToBottom);
+    },
+    handleError(data) {
+      if (!data) return;
+      if (data.sessionId && data.sessionId !== this.sessionId) return;
+      const fatal = [
+        "RATE_LIMITED",
+        "SESSION_BUSY",
+        "SERVER_BUSY",
+        "INVALID_INPUT",
+        "CHAT_FAILED",
+        "JOIN_FAILED",
+        "NOT_GENERATING",
+      ].includes(data.code);
+      this.$message({
+        type: fatal ? "warning" : "error",
+        message: data.message || "分析服务异常",
+        duration: 5000,
+      });
+      if (fatal) {
+        this.loading = false;
+        this.stopping = false;
+      }
+    },
+    handlePong(data) {
+      if (data && data.type === "stopping") {
+        // 等待服务端发送 done
       }
     },
     ask(prompt) {
@@ -363,228 +655,193 @@ export default {
     send() {
       const text = this.input.trim();
       if (!text || this.loading) return;
-
-      this.addMessage("user", text);
-      this.input = "";
-      this.lastQuestion = text;
-      this.loading = true;
-
       if (!this.connected || !this.socket) {
-        this.loading = false;
-        this.addMessage("assistant", this.buildLocalAnswer(text));
+        this.messages.push({
+          id: randomId("m_"),
+          role: "user",
+          content: text,
+          time: this.currentTime(),
+          status: "done",
+          charts: [],
+          tools: [],
+        });
+        this.messages.push({
+          id: randomId("m_"),
+          role: "assistant",
+          content: this.buildLocalAnswer(text),
+          time: this.currentTime(),
+          status: "done",
+          charts: [],
+          tools: [],
+        });
+        this.input = "";
+        this.$nextTick(this.scrollToBottom);
         return;
       }
-
-      this.socket.emit(
-        "message",
-        JSON.stringify({
-          type: "message",
-          content: this.buildPrompt(text),
+      this.messages.push({
+        id: randomId("m_"),
+        role: "user",
+        content: text,
+        time: this.currentTime(),
+        status: "done",
+        charts: [],
+        tools: [],
+      });
+      this.input = "";
+      this.loading = true;
+      this.stopping = false;
+      this.currentAssistantId = null;
+      this.socket.emit("message", {
+        sessionId: this.sessionId,
+        content: text,
+        mode: "analyst",
+        context: this.normalizedContext(),
+        clientId: this.clientId,
+      });
+      this.$nextTick(this.scrollToBottom);
+    },
+    stopGeneration() {
+      if (!this.socket || !this.connected) return;
+      this.stopping = true;
+      this.socket.emit("stop", {
+        sessionId: this.sessionId,
+        messageId: this.currentAssistantId,
+      });
+    },
+    newSession() {
+      if (this.loading && this.socket && this.connected) {
+        this.socket.emit("stop", { sessionId: this.sessionId });
+      }
+      this.sessionId = randomId("s_");
+      try {
+        localStorage.setItem(SESSION_KEY, this.sessionId);
+      } catch (e) {
+        // ignore
+      }
+      this.messages = [];
+      this.loading = false;
+      this.stopping = false;
+      this.currentAssistantId = null;
+      this.sendJoin();
+    },
+    clearChat() {
+      this.$confirm("确认清空当前会话？服务端历史记录也会删除。", "清空会话", {
+        confirmButtonText: "清空",
+        cancelButtonText: "取消",
+        type: "warning",
+      })
+        .then(async () => {
+          try {
+            await fetch(
+              this.wsBaseUrl() + "/api/chat/sessions/" + this.sessionId,
+              { method: "DELETE" }
+            );
+          } catch (e) {
+            // ignore
+          }
+          this.newSession();
         })
-      );
-      this.startResponseTimer();
+        .catch(() => {});
     },
-    buildPrompt(question) {
-      const summary = this.dataSummaryText();
-      return [
-        "你是医疗数据分析助手。请严格依据下面提供的平台实时数据回答问题，不要编造数据；",
-        "回答使用中文 Markdown，先给结论，再列依据，必要时给出简洁的表格或列表。",
-        "",
-        "【平台实时数据摘要】",
-        summary,
-        "",
-        "【分析条件】",
-        this.contextText,
-        "",
-        "【用户问题】",
-        question,
-      ].join("\n");
-    },
-    dataSummaryText() {
-      const lines = [];
-      lines.push(
-        `病例总量 ${this.totalCases} 条，今日新增 ${this.snapshot.summary.todayNew || 0} 条。`
-      );
-      lines.push(
-        "疾病 Top5：" +
-          this.topDiseases.map((item) => `${item.name} ${item.value} 例`).join("、")
-      );
-      lines.push(
-        "医院 Top5：" +
-          this.topHospitals.map((item) => `${item.name} ${item.value} 例`).join("、")
-      );
-      const genders = this.snapshot.distributions.gender || [];
-      if (genders.length) {
-        lines.push(
-          "性别构成：" +
-            genders.map((item) => `${item.name} ${item.value} 例`).join("、")
-        );
-      }
-      const ages = this.snapshot.distributions.age || [];
-      if (ages.length) {
-        lines.push(
-          "年龄分布：" + ages.map((item) => `${item.name} ${item.value} 例`).join("、")
-        );
-      }
-      const freshness = this.snapshot.freshness || {};
-      lines.push(
-        `最近同步：${freshness.lastSyncAt || "未知"}（${freshness.statusLabel || "未知"}）。`
-      );
-      return lines.join("\n");
+    isActiveMessage(message) {
+      return message.id === this.currentAssistantId;
     },
     buildLocalAnswer(question) {
       const q = String(question || "");
       const total = this.totalCases || 1;
-      const lines = [];
-
-      if (this.context.disease || this.context.gender || this.context.range !== "all") {
-        lines.push("> 分析条件：" + this.contextText);
-        lines.push("");
-      }
-
+      const lines = ["### 本地数据速览", "", "> AI 服务未连接，以下为平台本地实时统计结果。", ""];
       if (/医院/.test(q)) {
-        lines.push("### 医院病例数 Top5");
-        lines.push("");
+        lines.push("#### 医院病例数 Top5", "");
         this.topHospitals.forEach((item, index) => {
           lines.push(`${index + 1}. ${item.name}：${item.value} 例`);
         });
       } else if (/年龄/.test(q)) {
-        lines.push("### 年龄分布");
-        lines.push("");
+        lines.push("#### 年龄分布", "");
         (this.snapshot.distributions.age || []).forEach((item) => {
           lines.push(
-            `- ${item.name} 岁：${item.value} 例（${((item.value / total) * 100).toFixed(1)}%）`
+            `- ${item.name}：${item.value} 例（${((item.value / total) * 100).toFixed(1)}%）`
           );
         });
       } else if (/性别/.test(q)) {
-        lines.push("### 性别构成");
-        lines.push("");
+        lines.push("#### 性别构成", "");
         (this.snapshot.distributions.gender || []).forEach((item) => {
           lines.push(
             `- ${item.name}：${item.value} 例（${((item.value / total) * 100).toFixed(1)}%）`
           );
         });
       } else if (/趋势|月份|月度|时间/.test(q)) {
-        lines.push("### 月度病例趋势");
-        lines.push("");
+        lines.push("#### 月度病例趋势", "");
         (this.snapshot.distributions.month || []).forEach((item) => {
           lines.push(`- ${item.name}：${item.value} 例`);
         });
-      } else if (/疾病|病种|哪些病/.test(q)) {
-        lines.push("### 疾病分布 Top5");
-        lines.push("");
+      } else {
+        lines.push("#### 疾病分布 Top5", "");
         this.topDiseases.forEach((item, index) => {
           lines.push(
             `${index + 1}. ${item.name}：${item.value} 例（${((item.value / total) * 100).toFixed(1)}%）`
           );
         });
-      } else {
-        lines.push("### 当前数据速览");
-        lines.push("");
-        lines.push(this.dataSummaryText().replace(/\n/g, "  \n"));
       }
-
       lines.push("");
-      lines.push(
-        "> 说明：AI 服务当前不可用，以上为平台本地实时统计结果；配置 DeepSeek API Key 后可获得自然语言分析与解读。"
-      );
+      lines.push("> 医疗免责声明：以上为平台本地统计，仅供参考，不替代医生诊断。");
       return lines.join("\n");
-    },
-    startResponseTimer() {
-      this.clearResponseTimer();
-      this.responseTimer = setTimeout(() => {
-        if (!this.loading) return;
-        this.loading = false;
-        this.$message.warning("AI 响应超时，已返回本地数据摘要");
-        this.addMessage("assistant", this.buildLocalAnswer(this.lastQuestion));
-      }, 60000);
-    },
-    clearResponseTimer() {
-      if (this.responseTimer) {
-        clearTimeout(this.responseTimer);
-        this.responseTimer = null;
-      }
-    },
-    addMessage(role, content) {
-      this.messages.push({
-        role,
-        content,
-        time: this.currentTime(),
-      });
-      if (this.messages.length > 100) {
-        this.messages = this.messages.slice(-100);
-      }
-      this.saveMessages();
-      this.$nextTick(this.scrollToBottom);
     },
     formatMessage(content) {
       try {
-        marked.setOptions({
-          breaks: true,
-          gfm: true,
-          headerIds: false,
-          mangle: false,
-        });
-        let html = marked.parse(content || "");
-        html = html.replace(/<a /g, '<a target="_blank" ');
-        return html;
+        marked.setOptions({ breaks: true, gfm: true, headerIds: false, mangle: false });
+        const html = marked.parse(content || "");
+        return this.sanitizeHtml(html);
       } catch (err) {
         return String(content || "").replace(/\n/g, "<br>");
       }
     },
-    scrollToBottom() {
-      const container = this.$refs.messageList;
-      if (container) container.scrollTop = container.scrollHeight;
+    sanitizeHtml(html) {
+      const div = document.createElement("div");
+      div.innerHTML = html;
+      div
+        .querySelectorAll("script,iframe,object,embed,style,link,meta,form")
+        .forEach((node) => node.remove());
+      div.querySelectorAll("*").forEach((node) => {
+        Array.from(node.attributes || []).forEach((attr) => {
+          const name = attr.name.toLowerCase();
+          const value = String(attr.value || "");
+          if (
+            name.startsWith("on") ||
+            (["href", "src", "xlink:href"].includes(name) &&
+              /^\s*javascript:/i.test(value))
+          ) {
+            node.removeAttribute(attr.name);
+          }
+        });
+      });
+      return div.innerHTML;
+    },
+    formatTime(value) {
+      if (!value) return this.currentTime();
+      const date = new Date(value);
+      if (isNaN(date.getTime())) return String(value).slice(11, 16);
+      return (
+        date.getHours().toString().padStart(2, "0") +
+        ":" +
+        date.getMinutes().toString().padStart(2, "0")
+      );
     },
     currentTime() {
       const now = new Date();
-      return `${now.getHours().toString().padStart(2, "0")}:${now
-        .getMinutes()
-        .toString()
-        .padStart(2, "0")}`;
+      return (
+        now.getHours().toString().padStart(2, "0") +
+        ":" +
+        now.getMinutes().toString().padStart(2, "0")
+      );
     },
-    saveMessages() {
-      try {
-        localStorage.setItem(
-          STORAGE_KEY,
-          JSON.stringify({ messages: this.messages, updatedAt: new Date().toISOString() })
-        );
-      } catch (err) {
-        // 本地存储不可用时忽略
+    scrollToBottom() {
+      const container = this.$refs.messageList;
+      if (!container) return;
+      const nearBottom =
+        container.scrollHeight - container.scrollTop - container.clientHeight < 160;
+      if (nearBottom || this.loading) {
+        container.scrollTop = container.scrollHeight;
       }
-    },
-    loadMessages() {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) return;
-        const data = JSON.parse(raw);
-        const updated = data.updatedAt ? new Date(data.updatedAt) : null;
-        const thirtyDaysAgo = new Date();
-        thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-        if (updated && updated < thirtyDaysAgo) return;
-        this.messages = Array.isArray(data.messages) ? data.messages.slice(-100) : [];
-      } catch (err) {
-        this.messages = [];
-      }
-    },
-    clearChat() {
-      this.$confirm("确认清空当前对话记录？", "清空对话", {
-        confirmButtonText: "清空",
-        cancelButtonText: "取消",
-        type: "warning",
-      })
-        .then(() => {
-          this.messages = [];
-          this.loading = false;
-          this.clearResponseTimer();
-          try {
-            localStorage.removeItem(STORAGE_KEY);
-          } catch (err) {
-            // ignore
-          }
-          this.$message.success("对话已清空");
-        })
-        .catch(() => {});
     },
   },
 };
@@ -628,6 +885,14 @@ export default {
     align-items: center;
     gap: 10px;
   }
+}
+
+.session-chip {
+  font-size: 11px;
+  color: #6f90b5;
+  padding: 4px 10px;
+  border-radius: 12px;
+  background: rgba(20, 46, 80, 0.45);
 }
 
 .conn-badge {
@@ -726,8 +991,8 @@ export default {
 }
 
 .welcome {
-  max-width: 640px;
-  margin: 30px auto 0;
+  max-width: 680px;
+  margin: 24px auto 0;
   text-align: center;
   .welcome-icon {
     width: 54px;
@@ -754,7 +1019,7 @@ export default {
 
 .prompt-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 10px;
 }
 .prompt-card {
@@ -786,7 +1051,7 @@ export default {
 .message-row {
   display: flex;
   gap: 10px;
-  margin-bottom: 16px;
+  margin-bottom: 18px;
   .avatar {
     flex: 0 0 34px;
     height: 34px;
@@ -797,8 +1062,9 @@ export default {
     font-weight: 600;
   }
   .message-body {
-    max-width: 78%;
+    max-width: 82%;
     min-width: 0;
+    flex: 1;
   }
   .message-meta {
     font-size: 11px;
@@ -807,6 +1073,12 @@ export default {
     span {
       margin-left: 8px;
       color: #5f7f9f;
+    }
+    .live-tag {
+      color: #37e2c4;
+    }
+    .interrupt-tag {
+      color: #f7b84b;
     }
   }
   .message-content {
@@ -842,6 +1114,74 @@ export default {
       border: 1px solid rgba(79, 163, 255, 0.18);
     }
   }
+}
+
+.tool-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  padding: 3px 9px;
+  border-radius: 12px;
+  color: #9fc0e0;
+  background: rgba(79, 163, 255, 0.08);
+  border: 1px solid rgba(79, 163, 255, 0.2);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  .tool-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #4fd1ff;
+  }
+  &.running {
+    color: #f7b84b;
+    border-color: rgba(247, 184, 75, 0.35);
+    .tool-dot {
+      background: #f7b84b;
+      animation: pulse 1s infinite ease-in-out;
+    }
+  }
+  &.error {
+    color: #ff8f8f;
+    border-color: rgba(255, 122, 122, 0.35);
+    .tool-dot {
+      background: #ff7a7a;
+    }
+  }
+}
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 0.3;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.chart-list {
+  margin: 6px 0 8px;
+  max-width: 720px;
+}
+
+.error-note {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #ff8f8f;
+}
+.usage-note {
+  margin-top: 5px;
+  font-size: 10px;
+  color: #5f7f9f;
 }
 
 .typing {
@@ -911,6 +1251,10 @@ export default {
   .composer-tip {
     font-size: 11px;
     color: #5f7f9f;
+  }
+  .composer-buttons {
+    display: flex;
+    gap: 8px;
   }
 }
 
@@ -1078,6 +1422,9 @@ export default {
   color: #5f7f9f;
   line-height: 1.6;
   padding: 0 4px;
+  strong {
+    color: #8fb6dd;
+  }
 }
 
 @media (max-width: 1500px) {
@@ -1103,7 +1450,7 @@ export default {
 </style>
 
 <style lang="less">
-/* v-html 渲染的 Markdown 内容不带 scoped 属性，这里统一补充排版 */
+/* v-html 渲染的 Markdown 内容不带 scoped 属性 */
 .ai-analyst .message-content {
   > :first-child {
     margin-top: 0;
@@ -1113,6 +1460,13 @@ export default {
   }
   p {
     margin: 6px 0;
+  }
+  h1,
+  h2,
+  h3,
+  h4 {
+    color: #e3f1ff;
+    margin: 10px 0 6px;
   }
   ul,
   ol {

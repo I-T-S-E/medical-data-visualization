@@ -32,10 +32,19 @@
 
 ### 5. AI医疗助手
 - **多对话管理**：支持创建、切换、重命名、删除多个对话
+- **流式问答**：基于DeepSeek大模型逐字输出，支持停止生成
 - **智能问答**：基于DeepSeek大模型的医疗咨询服务
 - **快速咨询**：提供常见医疗问题快速入口
 - **Markdown支持**：AI回复支持富文本格式显示
-- **数据持久化**：对话历史自动保存，支持30天内查看
+- **服务端持久化**：会话与消息写入 `chat_sessions` / `chat_messages`，支持刷新与换设备恢复（保留30天）
+
+### 6. AI数据分析助手
+- **自然语言查库**：通过 Function Calling 调用只读数据工具，不编造统计数字
+- **多维分析**：疾病/性别/医院/科室/年龄/年龄段/月份分布与排名
+- **ECharts图表**：工具结果自动生成柱状图、饼图、折线图并随流式回答展示
+- **上下文筛选**：疾病、性别、时间范围随问题发送
+- **相似病例**：基于症状描述检索平台相似病例摘要
+- **流式与工具状态**：实时显示“正在查询”、逐字回答，支持 stop 取消
 
 ## 技术栈
 
@@ -43,6 +52,8 @@
 - **Python 3.8+**
 - **Flask**: Web框架
 - **Flask-SocketIO**: WebSocket通信
+- **DeepSeek API**: 流式对话 + Function Calling（工具查库）
+- **APScheduler**: 对话会话过期清理
 - **SQLAlchemy**: ORM数据库操作
 - **Pandas**: 数据处理和分析
 - **Scikit-learn**: 机器学习算法
@@ -217,12 +228,15 @@ npm install
 打开两个终端（都在项目根目录，且虚拟环境已激活）：
 
 ```bash
-# 终端 1：启动 WebSocket 服务（AI 医疗助手，对接 DeepSeek）
+# 终端 1：启动 WebSocket 网关（/ws/chat + /ws/data，端口 5001）
 python websocket_chat.py
 
 # 终端 2：启动 Flask 主服务（REST API + 数据管理 + 报告生成等）
 python app.py
 ```
+
+> 对话功能需要 `chat_sessions` / `chat_messages` 表。服务启动时会自动幂等建表；
+> 也可以手动执行 `db/migrations/003_chat.sql`。
 
 #### 4.3 启动前端服务
 
@@ -294,10 +308,14 @@ python -m spiders.start_scheduler --action run --job crawl_all_diseases
 2. 在 `.env` 中正确配置 `DB_HOST/DB_PORT/DB_USER/DB_PASSWORD/DB_NAME/DB_CHARSET`。
 3. 确保 MySQL 服务启动后，再运行 `python app.py`、爬虫脚本或 AI 模型训练脚本。
 
+> 本机调试建议：不要把真实密码写进仓库中的 `.env`，可在项目根目录创建 `.env.local` 覆盖
+> `DB_PASSWORD` 等配置。该文件已被 `.gitignore` 忽略，`utils/db_config.py` 会自动加载。
+
 ### AI模型配置
 1. 注册DeepSeek账号获取API Key
 2. 在 `.env` 文件中配置 `DEEPSEEK_API_KEY`
-3. 可在 `websocket_chat.py` 中调整模型参数
+3. 可选配置 `DEEPSEEK_BASE_URL`、`DEEPSEEK_MODEL`、`DEEPSEEK_TEMPERATURE`、`DEEPSEEK_MAX_TOKENS`，无需修改代码
+4. 完整配置项与对话服务参数见 `docs/AI_ANALYST.md` 与 `.env.example`
 
 ### 端口配置
 - Flask主服务：5000（app.py）
@@ -396,9 +414,11 @@ npm install socket.io-client@4.5.4 --save
 - 确认数据库中有数据
 
 ### Q4: 聊天记录丢失？
-- 聊天记录保存在浏览器localStorage中
-- 清除浏览器数据会导致记录丢失
-- 系统自动保留30天内的对话
+- 新版对话记录保存在服务端 `chat_sessions` / `chat_messages` 表，默认保留 30 天
+- 浏览器只缓存会话列表与最近消息；刷新后会从服务端恢复
+- 换设备时可访问 `/ai-analyst?session=<会话ID>` 或 `/ai-chat?session=<会话ID>` 恢复
+- 如果数据库不可用，服务会降级为进程内存储，重启后历史会丢失（日志会有提示）
+- 清除浏览器数据不会删除服务端历史，但可能丢失本地会话 ID
 
 ## 开发说明
 
@@ -416,6 +436,46 @@ npm install socket.io-client@4.5.4 --save
 - Python: PEP 8
 - JavaScript: ESLint
 - Vue: Vue Style Guide
+
+### 运行测试
+```bash
+python -m pytest tests -q
+```
+
+## 大模型对话子系统（新增）
+
+详细设计与协议见 [`docs/AI_ANALYST.md`](docs/AI_ANALYST.md)。
+
+### 页面
+
+| 路由 | 页面 | 定位 |
+| --- | --- | --- |
+| `/ai-chat` | `AiChat.vue` | 通用医疗问答：流式输出、多会话、服务端持久化、停止生成 |
+| `/ai-analyst` | `AiAnalyst.vue` | 基于平台数据的智能分析：工具查库、ECharts 图表、筛选上下文 |
+
+### WebSocket 事件
+
+客户端 → 服务端：`join`、`message`、`stop`、`ping`。
+
+服务端 → 客户端：`connected`、`session`、`delta`、`tool`、`chart`、`done`、`error`、`pong`。
+
+### 后端模块
+
+- `backend/realtime/socket_gateway.py`：统一承载 `/ws/chat` 与 `/ws/data`，端口 5001；
+- `backend/services/llm_provider.py`：`LLMProvider` + `DeepSeekProvider`（Adapter + Strategy）；
+- `backend/services/llm_service.py`：流式编排、工具循环、持久化、本地降级；
+- `backend/services/chat_tools.py`：Function Calling 工具与 ECharts 配置；
+- `backend/repositories/analytics_repository.py`：只读参数化 SQL，表白名单 + LIMIT 200 + 5s 超时；
+- `backend/repositories/chat_repository.py`：会话/消息仓储，MySQL 不可用时降级内存；
+- `db/migrations/003_chat.sql`：`chat_sessions` / `chat_messages` 表结构。
+
+### 安全约束
+
+- 模型只调用工具，不能生成或执行裸 SQL；
+- API Key 仅从 `.env` 读取；
+- 按 IP / 会话滑动窗口限流，同会话禁止并发生成；
+- 输入内容审查 + 系统提示词医疗边界 + 回答自动追加医疗免责声明；
+- 回答先经过 Markdown 渲染再移除危险标签与事件属性，降低 XSS 风险。
 
 ## 注意事项
 

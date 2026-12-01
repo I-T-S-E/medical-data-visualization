@@ -8,11 +8,16 @@ from dotenv import load_dotenv
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.dirname(_BASE_DIR)
 _DOTENV_PATH = os.path.join(_PROJECT_ROOT, ".env")
+_LOCAL_DOTENV_PATH = os.path.join(_PROJECT_ROOT, ".env.local")
 if os.path.exists(_DOTENV_PATH):
     load_dotenv(_DOTENV_PATH)
 else:
     # 回退到默认行为：从当前工作目录向上查找
     load_dotenv()
+
+# 本机开发覆盖文件（已被 .gitignore 忽略），不提交真实密码
+if os.path.exists(_LOCAL_DOTENV_PATH):
+    load_dotenv(_LOCAL_DOTENV_PATH, override=True)
 
 
 def get_db_config(**overrides):
