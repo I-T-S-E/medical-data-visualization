@@ -399,6 +399,12 @@
   font-size: 12px;
 }
 
+.streaming-tag {
+  color: #37e2c4;
+  font-size: 11px;
+  margin-left: 8px;
+}
+
 .message-content {
   background: rgba(10, 25, 47, 0.8);
   border: 1px solid rgba(82, 162, 228, 0.2);
@@ -514,10 +520,32 @@
 }
 
 .input-tips {
-  text-align: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
   margin-top: 8px;
   color: rgba(82, 162, 228, 0.5);
   font-size: 12px;
+}
+
+.stop-btn {
+  border: 1px solid rgba(255, 122, 122, 0.45);
+  background: rgba(255, 122, 122, 0.12);
+  color: #ff9b9b;
+  border-radius: 12px;
+  padding: 3px 10px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.stop-btn:hover {
+  background: rgba(255, 122, 122, 0.22);
+}
+
+.stop-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 /* 滚动条样式 */

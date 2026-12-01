@@ -11,16 +11,16 @@
           新建对话
         </button>
       </div>
-      
+
       <div class="conversations-list">
-        <div v-for="conv in conversations" 
+        <div v-for="conv in conversations"
              :key="conv.id"
              :class="['conversation-item', { active: currentConversationId === conv.id }]"
              @click="switchConversation(conv.id)">
-          
+
           <div class="conv-info">
             <div v-if="editingId === conv.id" class="conv-edit">
-              <input v-model="editingTitle" 
+              <input v-model="editingTitle"
                      @keyup.enter="saveTitle(conv.id)"
                      @keyup.esc="cancelEdit"
                      @blur="saveTitle(conv.id)"
@@ -30,7 +30,7 @@
             <div v-else class="conv-title">{{ conv.title }}</div>
             <div class="conv-time">{{ formatDate(conv.updatedAt) }}</div>
           </div>
-          
+
           <div class="conv-actions">
             <button @click.stop="startEdit(conv)" class="action-btn" title="重命名">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor">
@@ -45,7 +45,7 @@
             </button>
           </div>
         </div>
-        
+
         <div v-if="conversations.length === 0" class="no-conversations">
           暂无对话记录
         </div>
@@ -62,7 +62,7 @@
         </button>
         <div class="header-info">
           <h2>{{ currentConversation ? currentConversation.title : 'AI医疗助手' }}</h2>
-          <span class="header-subtitle">基于DeepSeek的智能医疗咨询服务</span>
+          <span class="header-subtitle">基于 DeepSeek 的流式医疗咨询 · 会话历史服务端保存 30 天</span>
         </div>
         <div class="header-actions">
           <span :class="['connection-status', wsConnected ? 'connected' : 'disconnected']">
@@ -79,8 +79,8 @@
             <img src="../assets/doctor-avatar.svg" alt="AI助手" @error="handleImageError">
           </div>
           <h3>您好，我是AI医疗助手</h3>
-          <p>我可以为您提供医疗健康咨询、症状分析、用药指导等服务</p>
-          
+          <p>我可以为您提供医疗健康咨询、症状分析、用药注意事项等服务</p>
+
           <div class="quick-prompts">
             <h4>快速开始</h4>
             <div class="prompt-grid">
@@ -106,7 +106,7 @@
 
         <!-- 消息列表 -->
         <div v-else class="messages-container" ref="messagesContainer">
-          <div v-for="(message, index) in currentMessages" :key="index" class="message-wrapper">
+          <div v-for="(message, index) in currentMessages" :key="message.messageId || index" class="message-wrapper">
             <div :class="['message-row', message.role]">
               <div class="message-avatar">
                 <img v-if="message.role === 'assistant'" src="../assets/doctor-avatar.svg" alt="助手" @error="handleImageError">
@@ -116,6 +116,7 @@
                 <div class="message-header">
                   <span class="message-author">{{ message.role === 'assistant' ? 'AI医疗助手' : '您' }}</span>
                   <span class="message-time">{{ message.time }}</span>
+                  <span v-if="message.status === 'streaming' && message.messageId === currentAssistantId" class="streaming-tag">生成中</span>
                 </div>
                 <div class="message-content" v-html="formatMessage(message.content)"></div>
               </div>
@@ -123,7 +124,7 @@
           </div>
 
           <!-- 加载中 -->
-          <div v-if="isLoading" class="message-wrapper">
+          <div v-if="isLoading && !hasStreamingMessage" class="message-wrapper">
             <div class="message-row assistant">
               <div class="message-avatar">
                 <img src="../assets/doctor-avatar.svg" alt="助手" @error="handleImageError">
@@ -146,7 +147,7 @@
       <!-- 输入区域 -->
       <div class="chat-input-area">
         <div class="input-container">
-          <textarea 
+          <textarea
             v-model="inputMessage"
             @keydown.enter.prevent="handleEnterKey"
             placeholder="输入您的问题..."
@@ -155,8 +156,8 @@
             rows="1"
             ref="chatInput"
           ></textarea>
-          <button @click="sendMessage" 
-                  :disabled="!inputMessage.trim() || isLoading" 
+          <button @click="sendMessage"
+                  :disabled="!inputMessage.trim() || isLoading"
                   class="send-btn">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor">
               <path d="M22 2L11 13M22 2L15 22L11 13L2 9L22 2Z" stroke-width="2" stroke-linecap="round"/>
@@ -165,6 +166,9 @@
         </div>
         <div class="input-tips">
           <span>Shift + Enter 换行 | Enter 发送</span>
+          <button v-if="isLoading" class="stop-btn" :disabled="stopping" @click="stopGeneration">
+            {{ stopping ? '正在停止…' : '停止生成' }}
+          </button>
         </div>
       </div>
     </div>
@@ -175,6 +179,14 @@
 import io from 'socket.io-client';
 import { marked } from 'marked';
 
+const CLIENT_KEY = 'ai_chat_client_id_v2';
+const CONVERSATIONS_KEY = 'ai_chat_conversations';
+const CURRENT_KEY = 'ai_chat_current_id';
+
+function randomId(prefix) {
+  return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+}
+
 export default {
   name: 'AiChat',
   data() {
@@ -183,46 +195,91 @@ export default {
       currentConversationId: null,
       inputMessage: '',
       isLoading: false,
+      stopping: false,
       socket: null,
       wsConnected: false,
       editingId: null,
       editingTitle: '',
-      sidebarVisible: true
+      sidebarVisible: true,
+      clientId: '',
+      currentAssistantId: null
     }
   },
-  
+
   computed: {
     currentConversation() {
       return this.conversations.find(c => c.id === this.currentConversationId);
     },
     currentMessages() {
       return this.currentConversation ? this.currentConversation.messages : [];
+    },
+    hasStreamingMessage() {
+      return this.currentMessages.some(m => m.role === 'assistant' && m.status === 'streaming');
     }
   },
-  
+
   mounted() {
+    this.clientId = this.ensureClientId();
     this.loadConversations();
-    this.connectWebSocket();
-    
-    // 如果没有对话，创建一个新的
+
+    const shared = this.sharedSessionId();
+    if (shared) {
+      this.conversations.unshift({
+        id: shared,
+        title: '共享会话',
+        messages: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      });
+      this.currentConversationId = shared;
+    }
+
     if (this.conversations.length === 0) {
       this.createNewChat();
+    } else if (!this.currentConversationId) {
+      this.currentConversationId = this.conversations[0].id;
     }
+
+    this.connectWebSocket();
   },
-  
+
   beforeDestroy() {
     if (this.socket) {
       this.socket.disconnect();
+      this.socket = null;
     }
   },
-  
+
   methods: {
-    // 生成唯一ID
-    generateId() {
-      return Date.now().toString(36) + Math.random().toString(36).substr(2);
+    ensureClientId() {
+      let id = '';
+      try {
+        id = localStorage.getItem(CLIENT_KEY) || '';
+      } catch (e) {
+        id = '';
+      }
+      if (!id) {
+        id = randomId('c_');
+        try {
+          localStorage.setItem(CLIENT_KEY, id);
+        } catch (e) {
+          // ignore
+        }
+      }
+      return id;
     },
-    
-    // 创建新对话
+    sharedSessionId() {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        return params.get('session');
+      } catch (e) {
+        return null;
+      }
+    },
+    generateId() {
+      return randomId('s_');
+    },
+
     createNewChat() {
       const newConversation = {
         id: this.generateId(),
@@ -231,174 +288,289 @@ export default {
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString()
       };
-      
+
       this.conversations.unshift(newConversation);
       this.currentConversationId = newConversation.id;
+      this.currentAssistantId = null;
+      this.isLoading = false;
       this.saveConversations();
-      
-      // 聚焦到输入框
+      this.sendJoin();
+
       this.$nextTick(() => {
-        if (this.$refs.chatInput) {
-          this.$refs.chatInput.focus();
-        }
+        if (this.$refs.chatInput) this.$refs.chatInput.focus();
       });
     },
-    
-    // 切换对话
+
     switchConversation(id) {
+      if (id === this.currentConversationId) return;
+      if (this.isLoading && this.socket && this.wsConnected) {
+        this.socket.emit('stop', { sessionId: this.currentConversationId });
+      }
       this.currentConversationId = id;
-      this.$nextTick(() => {
-        this.scrollToBottom();
-      });
+      this.currentAssistantId = null;
+      this.isLoading = false;
+      this.stopping = false;
+      this.sendJoin();
+      this.$nextTick(this.scrollToBottom);
     },
-    
-    // 删除对话
+
     deleteConversation(id) {
-      if (confirm('确定要删除这个对话吗？')) {
-        const index = this.conversations.findIndex(c => c.id === id);
-        if (index > -1) {
-          this.conversations.splice(index, 1);
-          
-          // 如果删除的是当前对话，切换到第一个对话或创建新对话
-          if (this.currentConversationId === id) {
-            if (this.conversations.length > 0) {
-              this.currentConversationId = this.conversations[0].id;
-            } else {
-              this.createNewChat();
-            }
+      if (!confirm('确定要删除这个对话吗？服务端历史也会删除。')) return;
+      this.deleteSessionRemote(id);
+      const index = this.conversations.findIndex(c => c.id === id);
+      if (index > -1) {
+        this.conversations.splice(index, 1);
+        if (this.currentConversationId === id) {
+          if (this.conversations.length > 0) {
+            this.currentConversationId = this.conversations[0].id;
+            this.sendJoin();
+          } else {
+            this.createNewChat();
           }
-          
-          this.saveConversations();
         }
+        this.saveConversations();
       }
     },
-    
-    // 开始编辑标题
+
     startEdit(conversation) {
       this.editingId = conversation.id;
       this.editingTitle = conversation.title;
       this.$nextTick(() => {
-        if (this.$refs.editInput) {
+        if (this.$refs.editInput && this.$refs.editInput[0]) {
           this.$refs.editInput[0].focus();
           this.$refs.editInput[0].select();
         }
       });
     },
-    
-    // 保存标题
+
     saveTitle(id) {
       const conversation = this.conversations.find(c => c.id === id);
       if (conversation && this.editingTitle.trim()) {
         conversation.title = this.editingTitle.trim();
         conversation.updatedAt = new Date().toISOString();
         this.saveConversations();
+        this.renameSessionRemote(id, conversation.title);
       }
       this.cancelEdit();
     },
-    
-    // 取消编辑
+
     cancelEdit() {
       this.editingId = null;
       this.editingTitle = '';
     },
-    
-    // 切换侧边栏
+
     toggleSidebar() {
       this.sidebarVisible = !this.sidebarVisible;
     },
-    
-    // WebSocket连接
+
+    wsBaseUrl() {
+      if (process.env.VUE_APP_WS_URL) return process.env.VUE_APP_WS_URL;
+      return 'http://' + window.location.hostname + ':5001';
+    },
+
     connectWebSocket() {
-      const socketUrl = `http://${window.location.hostname}:5001`;
-      
-      this.socket = io(socketUrl, {
+      this.socket = io(this.wsBaseUrl() + '/ws/chat', {
         path: '/socket.io/',
-        transports: ['websocket', 'polling']
+        transports: ['websocket', 'polling'],
+        reconnection: true,
+        reconnectionDelay: 1500,
+        reconnectionAttempts: Infinity
       });
-      
-      this.socket = io(`${socketUrl}/ws/chat`);
-      
+
       this.socket.on('connect', () => {
-        console.log('Socket.IO连接已建立');
+        this.wsConnected = true;
+        this.sendJoin();
+      });
+
+      this.socket.on('connected', () => {
         this.wsConnected = true;
       });
-      
-      this.socket.on('response', (data) => {
-        if (data.type === 'response') {
+
+      this.socket.on('session', (data) => {
+        if (!data || !data.session) return;
+        const sessionId = data.session.sessionId;
+        const conversation = this.conversations.find(c => c.id === sessionId);
+        if (!conversation) return;
+        const isCurrent = sessionId === this.currentConversationId;
+        const serverMessages = (data.messages || []).map(this.mapServerMessage);
+        // 兼容升级前仅存 localStorage 的旧对话：服务端为空时保留本地展示
+        if (serverMessages.length || !conversation.messages.length) {
+          conversation.messages = serverMessages;
+        }
+        if (data.session.title && data.session.title !== '新对话') {
+          conversation.title = data.session.title;
+        }
+        conversation.updatedAt = data.session.updatedAt || new Date().toISOString();
+        if (isCurrent) {
+          this.currentAssistantId = null;
+          if (data.active && data.pending && data.pending.length) {
+            const pending = data.pending[data.pending.length - 1];
+            this.currentAssistantId = pending.messageId;
+            this.isLoading = true;
+          } else {
+            this.isLoading = false;
+          }
+        }
+        this.saveConversations();
+        if (isCurrent) this.$nextTick(this.scrollToBottom);
+      });
+
+      this.socket.on('delta', (data) => {
+        if (!data) return;
+        if (data.sessionId && data.sessionId !== this.currentConversationId) return;
+        const conversation = this.currentConversation;
+        if (!conversation) return;
+        let message = conversation.messages.find(m => m.messageId === data.messageId);
+        if (data.start) {
+          if (message) {
+            message.content = '';
+            message.status = 'streaming';
+          } else {
+            message = this.createStreamingMessage(data.messageId);
+            conversation.messages.push(message);
+          }
+          this.currentAssistantId = data.messageId;
+          this.isLoading = true;
+        } else if (data.content) {
+          if (!message) {
+            message = this.createStreamingMessage(data.messageId);
+            conversation.messages.push(message);
+          }
+          message.content = (message.content || '') + data.content;
+          message.status = 'streaming';
+          this.currentAssistantId = data.messageId;
+          this.isLoading = true;
+        }
+        conversation.updatedAt = new Date().toISOString();
+        this.$nextTick(this.scrollToBottom);
+      });
+
+      this.socket.on('done', (data) => {
+        if (!data) return;
+        if (data.sessionId && data.sessionId !== this.currentConversationId) return;
+        const conversation = this.currentConversation;
+        if (conversation) {
+          const message = conversation.messages.find(m => m.messageId === data.messageId);
+          if (message) {
+            message.status = data.stopped ? 'stopped' : 'done';
+            message.usage = data.usage || {};
+          }
+          conversation.updatedAt = new Date().toISOString();
+        }
+        this.isLoading = false;
+        this.stopping = false;
+        this.currentAssistantId = null;
+        this.saveConversations();
+        this.$nextTick(this.scrollToBottom);
+      });
+
+      this.socket.on('error', (data) => {
+        if (!data) return;
+        if (data.sessionId && data.sessionId !== this.currentConversationId) return;
+        this.$message({ type: 'warning', message: data.message || 'AI 服务异常', duration: 5000 });
+        if (['RATE_LIMITED', 'SESSION_BUSY', 'SERVER_BUSY', 'INVALID_INPUT', 'CHAT_FAILED', 'JOIN_FAILED', 'NOT_GENERATING'].includes(data.code)) {
           this.isLoading = false;
-          this.addMessage('assistant', data.content);
-        } else if (data.type === 'error') {
-          this.isLoading = false;
-          this.$message?.error(data.message || '发生错误，请重试');
+          this.stopping = false;
         }
       });
-      
+
       this.socket.on('disconnect', () => {
-        console.log('Socket.IO连接已断开');
+        this.wsConnected = false;
+      });
+
+      this.socket.on('connect_error', () => {
         this.wsConnected = false;
       });
     },
-    
-    // 发送消息
-    sendMessage() {
-      if (!this.inputMessage.trim() || this.isLoading) return;
-      
-      if (!this.wsConnected) {
-        if (this.$message) {
-          this.$message.warning('连接未建立，请稍后重试');
-        }
-        return;
-      }
-      
-      // 添加用户消息
-      this.addMessage('user', this.inputMessage);
-      
-      // 发送到服务器
-      this.socket.emit('message', JSON.stringify({
-        type: 'message',
-        content: this.inputMessage
-      }));
-      
-      this.inputMessage = '';
-      this.isLoading = true;
-    },
-    
-    // 添加消息
-    addMessage(role, content) {
-      if (!this.currentConversation) return;
-      
-      const message = {
-        role,
-        content,
-        time: this.getCurrentTime()
-      };
-      
-      this.currentConversation.messages.push(message);
-      this.currentConversation.updatedAt = new Date().toISOString();
-      
-      // 自动生成对话标题（第一条用户消息）
-      if (role === 'user' && this.currentConversation.messages.length === 1) {
-        this.currentConversation.title = content.substring(0, 30) + (content.length > 30 ? '...' : '');
-      }
-      
-      this.saveConversations();
-      this.$nextTick(() => {
-        this.scrollToBottom();
+
+    sendJoin() {
+      if (!this.socket || !this.socket.connected || !this.currentConversationId) return;
+      this.socket.emit('join', {
+        sessionId: this.currentConversationId,
+        clientId: this.clientId,
+        mode: 'general',
+        context: {}
       });
     },
-    
-    // 快速开始
+
+    mapServerMessage(message) {
+      return {
+        messageId: message.messageId,
+        role: message.role,
+        content: message.content || '',
+        status: message.status || 'done',
+        usage: message.usage || {},
+        time: this.formatClock(message.createdAt)
+      };
+    },
+
+    createStreamingMessage(messageId) {
+      return {
+        messageId: messageId,
+        role: 'assistant',
+        content: '',
+        status: 'streaming',
+        usage: {},
+        time: this.getCurrentTime()
+      };
+    },
+
+    sendMessage() {
+      if (!this.inputMessage.trim() || this.isLoading) return;
+
+      if (!this.wsConnected) {
+        if (this.$message) this.$message.warning('连接未建立，请稍后重试');
+        return;
+      }
+      if (!this.currentConversation) return;
+
+      const content = this.inputMessage.trim();
+      this.currentConversation.messages.push({
+        messageId: randomId('m_'),
+        role: 'user',
+        content: content,
+        status: 'done',
+        time: this.getCurrentTime()
+      });
+
+      if (this.currentConversation.messages.length === 1) {
+        this.currentConversation.title = content.substring(0, 30) + (content.length > 30 ? '...' : '');
+      }
+      this.currentConversation.updatedAt = new Date().toISOString();
+      this.saveConversations();
+
+      this.socket.emit('message', {
+        sessionId: this.currentConversationId,
+        content: content,
+        mode: 'general',
+        clientId: this.clientId
+      });
+
+      this.inputMessage = '';
+      this.isLoading = true;
+      this.stopping = false;
+      this.currentAssistantId = null;
+      this.$nextTick(this.scrollToBottom);
+    },
+
+    stopGeneration() {
+      if (!this.socket || !this.wsConnected) return;
+      this.stopping = true;
+      this.socket.emit('stop', {
+        sessionId: this.currentConversationId,
+        messageId: this.currentAssistantId
+      });
+    },
+
     quickStart(prompt) {
       this.inputMessage = prompt;
       this.sendMessage();
     },
-    
-    // 处理回车键
+
     handleEnterKey(event) {
       if (!event.shiftKey) {
         this.sendMessage();
       } else {
-        // Shift+Enter 换行
         const start = event.target.selectionStart;
         const end = event.target.selectionEnd;
         const value = event.target.value;
@@ -408,8 +580,7 @@ export default {
         });
       }
     },
-    
-    // 格式化消息
+
     formatMessage(content) {
       try {
         marked.setOptions({
@@ -418,53 +589,58 @@ export default {
           headerIds: false,
           mangle: false
         });
-        
-        let html = marked.parse(content);
-        html = html.replace(/<a /g, '<a target="_blank" ');
-        return html;
+        const html = marked.parse(content || '');
+        return this.sanitizeHtml(html);
       } catch (error) {
         console.error('Markdown解析失败:', error);
-        return content.replace(/\n/g, '<br>');
+        return String(content || '').replace(/\n/g, '<br>');
       }
     },
-    
-    // 保存对话到localStorage
+
+    sanitizeHtml(html) {
+      const div = document.createElement('div');
+      div.innerHTML = html;
+      div.querySelectorAll('script,iframe,object,embed,style,link,meta,form').forEach(node => node.remove());
+      div.querySelectorAll('*').forEach(node => {
+        Array.from(node.attributes || []).forEach(attr => {
+          const name = attr.name.toLowerCase();
+          const value = String(attr.value || '');
+          if (name.startsWith('on') || (['href', 'src', 'xlink:href'].includes(name) && /^\s*javascript:/i.test(value))) {
+            node.removeAttribute(attr.name);
+          }
+        });
+      });
+      return div.innerHTML;
+    },
+
     saveConversations() {
       try {
-        // 限制每个对话最多100条消息，最多保存20个对话
         const conversationsToSave = this.conversations.slice(0, 20).map(conv => ({
           ...conv,
           messages: conv.messages.slice(-100)
         }));
-        
-        localStorage.setItem('ai_chat_conversations', JSON.stringify(conversationsToSave));
-        localStorage.setItem('ai_chat_current_id', this.currentConversationId);
+        localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(conversationsToSave));
+        localStorage.setItem(CURRENT_KEY, this.currentConversationId);
       } catch (error) {
         console.error('保存对话失败:', error);
       }
     },
-    
-    // 加载对话
+
     loadConversations() {
       try {
-        const saved = localStorage.getItem('ai_chat_conversations');
-        const currentId = localStorage.getItem('ai_chat_current_id');
-        
+        const saved = localStorage.getItem(CONVERSATIONS_KEY);
+        const currentId = localStorage.getItem(CURRENT_KEY);
+
         if (saved) {
           this.conversations = JSON.parse(saved);
-          
-          // 清理超过30天的对话
           const thirtyDaysAgo = new Date();
           thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-          
           this.conversations = this.conversations.filter(conv => {
-            return new Date(conv.updatedAt) > thirtyDaysAgo;
+            const updated = conv.updatedAt ? new Date(conv.updatedAt) : new Date();
+            return updated > thirtyDaysAgo;
           });
-          
           if (currentId && this.conversations.find(c => c.id === currentId)) {
             this.currentConversationId = currentId;
-          } else if (this.conversations.length > 0) {
-            this.currentConversationId = this.conversations[0].id;
           }
         }
       } catch (error) {
@@ -472,19 +648,46 @@ export default {
         this.conversations = [];
       }
     },
-    
-    // 工具方法
+
+    async deleteSessionRemote(sessionId) {
+      try {
+        await fetch(this.wsBaseUrl() + '/api/chat/sessions/' + sessionId, { method: 'DELETE' });
+      } catch (e) {
+        // ignore
+      }
+    },
+
+    async renameSessionRemote(sessionId, title) {
+      try {
+        await fetch(this.wsBaseUrl() + '/api/chat/sessions/' + sessionId, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: title })
+        });
+      } catch (e) {
+        // ignore
+      }
+    },
+
     getCurrentTime() {
       const now = new Date();
       return `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
     },
-    
+
+    formatClock(value) {
+      if (!value) return this.getCurrentTime();
+      const date = new Date(value);
+      if (isNaN(date.getTime())) return String(value).slice(11, 16);
+      return `${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
+    },
+
     formatDate(dateStr) {
       const date = new Date(dateStr);
+      if (isNaN(date.getTime())) return '';
       const now = new Date();
       const diff = now - date;
       const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-      
+
       if (days === 0) {
         return '今天 ' + this.getCurrentTime();
       } else if (days === 1) {
@@ -495,14 +698,12 @@ export default {
         return `${date.getMonth() + 1}/${date.getDate()}`;
       }
     },
-    
+
     scrollToBottom() {
       const container = this.$refs.messagesContainer;
-      if (container) {
-        container.scrollTop = container.scrollHeight;
-      }
+      if (container) container.scrollTop = container.scrollHeight;
     },
-    
+
     handleImageError(event) {
       event.target.src = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iODAiIGhlaWdodD0iODAiIHZpZXdCb3g9IjAgMCA4MCA4MCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPGNpcmNsZSBjeD0iNDAiIGN5PSI0MCIgcj0iNDAiIGZpbGw9IiM2MzY3ZjEiLz4KPHBhdGggZD0iTTQwIDI1QzQ0Ljk3MDYgMjUgNDkgMjkuMDI5NCA0OSAzNEM0OSAzOC45NzA2IDQ0Ljk3MDYgNDMgNDAgNDNDMzUuMDI5NCA0MyAzMSAzOC45NzA2IDMxIDM0QzMxIDI5LjAyOTQgMzUuMDI5NCAyNSA0MCAyNVoiIGZpbGw9IndoaXRlIi8+CjxwYXRoIGQ9Ik0yNSA1NUMyNSA0OS40NzcyIDI5LjQ3NzIgNDUgMzUgNDVINDVDNTAuNTIyOCA0NSA1NSA0OS40NzcyIDU1IDU1VjYwSDI1VjU1WiIgZmlsbD0id2hpdGUiLz4KPC9zdmc+';
     }
