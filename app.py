@@ -98,7 +98,6 @@ try:
 except Exception as _pred_bp_error:
     print(f"⚠️ 注册 /api/v1/predict 蓝图失败: {_pred_bp_error}")
 
-
 @app.route('/internal/data-changed', methods=['POST'])
 def internal_data_changed():
     """内部回调：数据同步完成后转发到 WebSocket 服务广播 data.updated。"""
